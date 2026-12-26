@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use galileo::MapView;
 use galileo::control::{EventProcessor, MouseButton, RawUserEvent, TouchEvent};
 use galileo::galileo_types::cartesian::{Point2, Size as MapSize};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::galileo_types::geo::{GeoPoint, NewGeoPoint};
+use galileo::{LayerCollection, MapView};
 use iced_core::widget::tree::{self, Tree};
 use iced_core::widget::{Meta, Operation};
 use iced_core::{
@@ -14,8 +14,14 @@ use iced_core::{
     overlay, renderer, touch,
 };
 
+use galileo::layer::feature_layer::FeatureId;
+
+use crate::feature::HitContext;
+use crate::interaction::{
+    DOUBLE_CLICK_DISTANCE, DOUBLE_CLICK_WINDOW, EventContext, FeatureDispatch, Features, Kind,
+};
 use crate::pipeline::MapPrimitive;
-use crate::state::{MapState, Projector, view_changed};
+use crate::state::{LayerKey, MapState, Projector, view_changed};
 
 /// How many galileo "scroll lines" a pixel of trackpad scrolling is worth
 ///
@@ -43,13 +49,14 @@ pub fn map<Message, W>(state: &MapState) -> MapWidget<Message, W> {
 ///
 /// ```no_run
 /// # use galileo_iced::{MapState, MapWidget};
-/// # use iced::Element;
+/// # use iced::{Element, Widget};
 /// # #[derive(Debug, Clone)]
 /// # enum Message { ViewChanged(galileo::MapView) }
-/// fn view(state: &MapState) -> Element<'_, Message> {
-///     MapWidget::new(state)
+/// fn view(state: &MapState) -> impl Widget<Message> + '_ {
+///     // `W` is the type of the pinned children. A map with none has to name
+///     // it, since there is nothing for inference to go on.
+///     MapWidget::<_, Element<'_, Message>>::new(state)
 ///         .on_view_change(Message::ViewChanged)
-///         .into()
 /// }
 /// ```
 ///
@@ -60,14 +67,13 @@ pub fn map<Message, W>(state: &MapState) -> MapWidget<Message, W> {
 /// ```no_run
 /// # use galileo_iced::{MapState, MapWidget};
 /// # use galileo::galileo_types::latlon;
-/// # use iced::Element;
+/// # use iced::Widget;
 /// # use iced::widget::{button, text};
 /// # #[derive(Debug, Clone)]
 /// # enum Message { Selected }
-/// fn view(state: &MapState) -> Element<'_, Message> {
+/// fn view(state: &MapState) -> impl Widget<Message> + '_ {
 ///     MapWidget::new(state)
 ///         .push(button(text("Seoul")).on_press(Message::Selected), latlon!(37.566, 126.978))
-///         .into()
 /// }
 /// ```
 pub struct MapWidget<Message, W> {
@@ -81,7 +87,11 @@ pub struct MapWidget<Message, W> {
     // Children
     pins: Vec<Pin>,
     children: Vec<W>,
+    features: Vec<Box<dyn FeatureDispatch<Message>>>,
 }
+
+/// A feature of one attached layer.
+type Target = (LayerKey, FeatureId);
 
 /// A click on the map: a button pressed and released without the pointer
 /// going anywhere much in between
@@ -102,6 +112,14 @@ struct Press {
     at: Instant,
     cursor: Point,
     travelled: f32,
+    /// The feature the press landed on.
+    feature: Option<Target>,
+}
+
+impl Press {
+    fn is_click(&self) -> bool {
+        self.at.elapsed() <= CLICK_DURATION && self.travelled <= CLICK_DISTANCE
+    }
 }
 
 struct Pin {
@@ -142,6 +160,7 @@ impl<Message, W> MapWidget<Message, W> {
             grab_cursor: true,
             pins: Vec::new(),
             children: Vec::new(),
+            features: Vec::new(),
         }
     }
 
@@ -213,17 +232,15 @@ impl<Message, W> MapWidget<Message, W> {
     ///
     /// ```no_run
     /// # use galileo_iced::{Click, MapState, MapWidget};
-    /// # use iced::Element;
-    /// # use iced::mouse;
+    /// # use iced::{Element, Widget, mouse};
     /// # #[derive(Debug, Clone)]
     /// # enum Message { Inspect(Click), Menu(Click) }
-    /// # fn view(state: &MapState) -> Element<'_, Message> {
-    /// MapWidget::new(state)
+    /// # fn view(state: &MapState) -> impl Widget<Message> + '_ {
+    /// MapWidget::<_, Element<'_, Message>>::new(state)
     ///     .on_click(|click| match click.button {
     ///         mouse::Button::Right => Message::Menu(click),
     ///         _ => Message::Inspect(click),
     ///     })
-    ///     .into()
     /// # }
     /// ```
     pub fn on_click(mut self, on_click: impl Fn(Click) -> Message + 'static) -> Self {
@@ -231,25 +248,341 @@ impl<Message, W> MapWidget<Message, W> {
         self
     }
 
-    fn track_click(
+    /// Attaches a handler to the features of a layer created with
+    /// [`MapState::add_feature_layer`](crate::MapState::add_feature_layer).
+    ///
+    /// Layers are probed topmost first, in the reverse of the order they were
+    /// attached here, and the first feature hit takes the event.
+    ///
+    /// ```no_run
+    /// # use galileo_iced::{FeatureEvent, FeatureLayerKey, Features, MapState, MapWidget};
+    /// # use iced::{Element, Widget};
+    /// # #[derive(Debug, Clone)]
+    /// # enum Message { Clicked(galileo::layer::FeatureId) }
+    /// # struct City;
+    /// # fn view(map: &MapState, cities: FeatureLayerKey<City>) -> impl Widget<Message> {
+    /// MapWidget::<_, Element<'static, Message>>::new(map).features(Features::new(cities).on_event(
+    ///     |event| match event {
+    ///         FeatureEvent::Clicked(hit) => Some(Message::Clicked(hit.id)),
+    ///         _ => None,
+    ///     },
+    /// ))
+    /// # }
+    /// ```
+    pub fn features<T>(mut self, features: Features<T, Message>) -> Self
+    where
+        T: Send + Sync + 'static,
+        Message: 'static,
+    {
+        self.features.push(Box::new(features));
+        self
+    }
+
+    /// The attached layer with this key, if it is still attached.
+    fn feature_layer(&self, key: LayerKey) -> Option<&dyn FeatureDispatch<Message>> {
+        self.features
+            .iter()
+            .find(|layer| layer.layer() == key)
+            .map(|layer| &**layer)
+    }
+
+    /// Runs the handler of the layer `target` belongs to.
+    fn emit(
+        &self,
+        layers: &mut LayerCollection,
+        kind: Kind,
+        (key, id): Target,
+        ctx: &EventContext<'_>,
+    ) -> Option<Message> {
+        self.feature_layer(key)?.emit(layers, kind, id, ctx)
+    }
+
+    /// Moves the hover to `hit`, reporting the feature left and the one
+    /// entered. Nothing happens while it stays on the same feature.
+    fn set_hover(
+        &self,
+        layers: &mut LayerCollection,
+        controls: &mut Controls,
+        hit: Option<Target>,
+        ctx: &EventContext<'_>,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if controls.hover == hit {
+            return;
+        }
+
+        let left = std::mem::replace(&mut controls.hover, hit);
+
+        if let Some(message) = left.and_then(|left| self.emit(layers, Kind::Exit, left, ctx)) {
+            shell.publish(message);
+        }
+
+        if let Some(message) = hit.and_then(|hit| self.emit(layers, Kind::Enter, hit, ctx)) {
+            shell.publish(message);
+        }
+    }
+
+    /// Hit-tests the attached layers and runs their handlers for `event`.
+    fn dispatch_features(
         &self,
         controls: &mut Controls,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
+    ) -> (Option<Target>, bool) {
+        if self.features.is_empty() {
+            controls.hover = None;
+            return (None, false);
+        }
+
+        // Only for events the feature dispatch acts on: a keystroke with the
+        // pointer over the map must not scan every feature.
+        if !pointing(event) {
+            return (None, false);
+        }
+
+        // Nor does a pan: the cursor shows `Grabbing` throughout, and hover
+        // catches up on the first move after the drag ends.
+        let moving = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                | Event::Touch(touch::Event::FingerMoved { .. })
+        );
+
+        if moving && controls.events.is_dragging() {
+            return (None, false);
+        }
+
+        // The cursor here is the one the pinned children may have levitated,
+        // so a pin over a feature hides the feature, as it hides the map.
+        let local = cursor.position_in(bounds);
+
+        let button = match event {
+            Event::Mouse(
+                mouse::Event::ButtonPressed(button) | mouse::Event::ButtonReleased(button),
+            ) => Some(*button),
+            _ => None,
+        };
+
+        self.state.with_map_mut_silent(|map| {
+            // The map only learns its new size in `prepare`, after layout has
+            // run, so using the map's own size would be a frame behind during
+            // a resize. Same reasoning as `layout`.
+            let view = map
+                .view()
+                .with_size(MapSize::new(bounds.width as f64, bounds.height as f64));
+            let layers = map.layers_mut();
+
+            // Silent on purpose: filling the projected-geometry cache must not
+            // request a redraw, or an idle map would repaint on mouse moves.
+            let hit = local.and_then(|local| {
+                // One `Projector` serves every layer: it is the whole reason
+                // projecting a few thousand positions per event is affordable.
+                let projector = Projector::new(&view)?;
+                let mut ctx = HitContext::new(&projector, &view, local);
+
+                self.features
+                    .iter()
+                    .rev()
+                    .find_map(|layer| layer.hit(layers, &mut ctx).map(|id| (layer.layer(), id)))
+            });
+
+            let ctx = EventContext::new(button, local.unwrap_or(Point::ORIGIN), &view);
+
+            let claimed = match event {
+                Event::Mouse(mouse::Event::CursorMoved { .. })
+                | Event::Touch(touch::Event::FingerMoved { .. }) => {
+                    self.set_hover(layers, controls, hit, &ctx, shell);
+                    false
+                }
+                Event::Mouse(mouse::Event::CursorLeft) => {
+                    self.set_hover(layers, controls, None, &ctx, shell);
+                    false
+                }
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+                    if let Some(message) =
+                        hit.and_then(|hit| self.emit(layers, Kind::Press, hit, &ctx))
+                    {
+                        shell.publish(message);
+                    }
+                    false
+                }
+                Event::Touch(touch::Event::FingerPressed { .. }) => {
+                    // There is no hover without contact, so a held finger is
+                    // the closest thing touch has to one.
+                    self.set_hover(layers, controls, hit, &ctx, shell);
+
+                    if let Some(message) =
+                        hit.and_then(|hit| self.emit(layers, Kind::Press, hit, &ctx))
+                    {
+                        shell.publish(message);
+                    }
+                    false
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(_))
+                | Event::Touch(
+                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
+                ) => {
+                    let mut clicked_feature = false;
+
+                    let claimed = hit.is_some_and(|hit| {
+                        if let Some(message) = self.emit(layers, Kind::Release, hit, &ctx) {
+                            shell.publish(message);
+                        }
+
+                        // The press has to have landed on the same feature,
+                        // and the gesture has to have been a click rather
+                        // than a drag that happened to end where it started.
+                        let Some(press) = controls
+                            .press
+                            .as_ref()
+                            .filter(|press| press.feature == Some(hit) && press.is_click())
+                        else {
+                            return false;
+                        };
+
+                        clicked_feature = true;
+
+                        let now = Instant::now();
+                        let (button, pressed_at) = (press.button, press.cursor);
+
+                        // The second half of a double click: only the double
+                        // click is reported, and the first click never is.
+                        if controls.pending_click.is_some_and(|pending| {
+                            pending.completed_by(hit, button, pressed_at, now)
+                        }) {
+                            controls.pending_click = None;
+
+                            if let Some(message) = self.emit(layers, Kind::DoubleClick, hit, &ctx) {
+                                shell.publish(message);
+                            }
+
+                            // The layer took the gesture when it held the
+                            // first click; this one is its other half.
+                            return true;
+                        }
+
+                        // A held click this one does not complete can no
+                        // longer become a double click.
+                        self.flush_click(layers, controls, &view, shell);
+
+                        let waits = self
+                            .feature_layer(hit.0)
+                            .is_some_and(|layer| layer.waits_for_double_click());
+
+                        if waits {
+                            let pending = PendingClick {
+                                target: hit,
+                                button,
+                                pressed_at,
+                                cursor: ctx.cursor,
+                                at: now,
+                            };
+
+                            // Wakes `update` with `RedrawRequested` once the
+                            // window has closed, to report the click then.
+                            shell.request_redraw_at(pending.deadline());
+                            controls.pending_click = Some(pending);
+
+                            // Whether `on_event` would answer the click is not
+                            // known until the window closes; claim it now so
+                            // the widget's own `on_click` cannot fire for it.
+                            return true;
+                        }
+
+                        // Answering the click with a message is what claims it.
+                        match self.emit(layers, Kind::Click, hit, &ctx) {
+                            Some(message) => {
+                                shell.publish(message);
+                                true
+                            }
+                            None => false,
+                        }
+                    });
+
+                    // Anything but a feature click — a click on the map, a
+                    // drag — ends a click sequence: a held click is reported
+                    // now rather than waiting out the window.
+                    if !clicked_feature {
+                        self.flush_click(layers, controls, &view, shell);
+                    }
+
+                    if matches!(event, Event::Touch(_)) {
+                        self.set_hover(layers, controls, None, &ctx, shell);
+                    }
+
+                    claimed
+                }
+                _ => false,
+            };
+
+            (hit, claimed)
+        })
+    }
+
+    fn flush_click(
+        &self,
+        layers: &mut LayerCollection,
+        controls: &mut Controls,
+        view: &MapView,
+        shell: &mut Shell<'_, Message>,
     ) {
-        let Some(on_click) = &self.on_click else {
+        let Some(pending) = controls.pending_click.take() else {
             return;
         };
 
+        let ctx = EventContext::new(Some(pending.button), pending.cursor, view);
+
+        // `None` when the layer is no longer attached or the feature is gone.
+        if let Some(message) = self.emit(layers, Kind::Click, pending.target, &ctx) {
+            shell.publish(message);
+        }
+    }
+
+    fn flush_due_click(
+        &self,
+        controls: &mut Controls,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(pending) = controls.pending_click else {
+            return;
+        };
+
+        if Instant::now() < pending.deadline() {
+            // Woken early by some other redraw; iced asks again each update.
+            shell.request_redraw_at(pending.deadline());
+            return;
+        }
+
+        self.state.with_map_mut_silent(|map| {
+            let view = map
+                .view()
+                .with_size(MapSize::new(bounds.width as f64, bounds.height as f64));
+
+            self.flush_click(map.layers_mut(), controls, &view, shell);
+        });
+    }
+
+    fn track_press(
+        controls: &mut Controls,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        feature: Option<Target>,
+    ) {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
+                // Only a press that lands on the map counts, which rules out
+                // presses taken by a pinned widget: `Cursor::levitate` makes
+                // `position_in` return `None`.
                 controls.press = cursor.position_in(bounds).map(|cursor| Press {
                     button: *button,
                     at: Instant::now(),
                     cursor,
                     travelled: 0.0,
+                    feature,
                 });
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -259,21 +592,41 @@ impl<Message, W> MapWidget<Message, W> {
                     press.travelled = press.travelled.max(press.cursor.distance(moved));
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
-                let Some(press) = controls.press.take_if(|press| press.button == *button) else {
-                    return;
-                };
-
-                if press.at.elapsed() <= CLICK_DURATION && press.travelled <= CLICK_DISTANCE {
-                    shell.publish(on_click(Click {
-                        button: *button,
-                        position: self.state.unproject(press.cursor),
-                        cursor: press.cursor,
-                    }));
-                }
-            }
             _ => {}
         }
+    }
+
+    /// Publishes the widget's own click, unless a feature already claimed it.
+    fn publish_click(
+        &self,
+        controls: &mut Controls,
+        event: &Event,
+        claimed: bool,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Event::Mouse(mouse::Event::ButtonReleased(button)) = event else {
+            return;
+        };
+
+        let Some(press) = controls.press.take_if(|press| press.button == *button) else {
+            return;
+        };
+
+        let Some(on_click) = &self.on_click else {
+            return;
+        };
+
+        if claimed || !press.is_click() {
+            return;
+        }
+
+        shell.publish(on_click(Click {
+            button: *button,
+            // The press point, not the release: within the click distance of
+            // each other by definition, and the press is what was aimed at.
+            position: self.state.unproject(press.cursor),
+            cursor: press.cursor,
+        }));
     }
 
     fn publish_cursor(
@@ -336,6 +689,39 @@ struct Controls {
     cursor_inside: bool,
     press: Option<Press>,
     animating: Option<MapView>,
+    /// The feature the pointer is over.
+    hover: Option<Target>,
+    pending_click: Option<PendingClick>,
+}
+
+/// A feature click not yet reported, because its layer waits for double
+/// clicks.
+#[derive(Debug, Clone, Copy)]
+struct PendingClick {
+    target: Target,
+    button: mouse::Button,
+    pressed_at: Point,
+    cursor: Point,
+    at: Instant,
+}
+
+impl PendingClick {
+    fn deadline(&self) -> Instant {
+        self.at + DOUBLE_CLICK_WINDOW
+    }
+
+    fn completed_by(
+        &self,
+        target: Target,
+        button: mouse::Button,
+        pressed_at: Point,
+        now: Instant,
+    ) -> bool {
+        self.target == target
+            && self.button == button
+            && self.pressed_at.distance(pressed_at) < DOUBLE_CLICK_DISTANCE
+            && now.saturating_duration_since(self.at) <= DOUBLE_CLICK_WINDOW
+    }
 }
 
 impl<Message, W> Meta for MapWidget<Message, W> {}
@@ -355,6 +741,8 @@ where
             cursor_inside: false,
             press: None,
             animating: None,
+            hover: None,
+            pending_click: None,
         })
     }
 
@@ -478,6 +866,7 @@ where
 
         if let Event::Window(iced_core::window::Event::RedrawRequested(_)) = event {
             self.publish_animation_step(controls, shell);
+            self.flush_due_click(controls, bounds, shell);
 
             if self.state.needs_redraw() || self.state.is_aniamting() {
                 shell.request_redraw();
@@ -488,6 +877,13 @@ where
 
         let is_dragging = controls.events.is_dragging();
         let is_over = cursor.is_over(bounds);
+
+        let (hit, claimed) = self.dispatch_features(controls, event, bounds, cursor, shell);
+
+        // After the feature dispatch, which reads the press recorded by an
+        // earlier event to decide whether a release ends a click, and before
+        // the release consumes it in `publish_click`.
+        Self::track_press(controls, event, bounds, cursor, hit);
 
         if let Some(raw_event) = translate(event, bounds, is_over, is_dragging) {
             let before = self.on_view_change.as_ref().map(|_| self.state.view());
@@ -517,7 +913,7 @@ where
             }
         }
 
-        self.track_click(controls, event, bounds, cursor, shell);
+        self.publish_click(controls, event, claimed, shell);
         self.publish_cursor(controls, event, bounds, is_over, shell);
     }
 
@@ -546,13 +942,33 @@ where
             return interaction;
         }
 
+        let controls = tree.state.downcast_ref::<Controls>();
+
+        // A pan in progress keeps its cursor, even over a feature.
+        if controls.events.is_dragging() {
+            return if self.grab_cursor {
+                mouse::Interaction::Grabbing
+            } else {
+                mouse::Interaction::None
+            };
+        }
+
+        // `update` has just hit-tested this pointer position; scanning every
+        // feature again here would double the cost of each mouse move.
+        if let Some(interaction) = controls
+            .hover
+            .filter(|_| cursor.is_over(bounds))
+            .and_then(|(key, _)| self.feature_layer(key))
+            .and_then(|layer| layer.interaction())
+        {
+            return interaction;
+        }
+
         if !self.grab_cursor {
             return mouse::Interaction::None;
         }
 
-        if tree.state.downcast_ref::<Controls>().events.is_dragging() {
-            mouse::Interaction::Grabbing
-        } else if cursor.is_over(layout.bounds()) {
+        if cursor.is_over(layout.bounds()) {
             mouse::Interaction::Grab
         } else {
             mouse::Interaction::None
@@ -616,6 +1032,19 @@ where
             window,
         )
     }
+}
+
+/// Whether an event moves or clicks a pointer, and so can land on a feature.
+fn pointing(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Mouse(
+            mouse::Event::CursorMoved { .. }
+                | mouse::Event::CursorLeft
+                | mouse::Event::ButtonPressed(_)
+                | mouse::Event::ButtonReleased(_)
+        ) | Event::Touch(_)
+    )
 }
 
 /// Whether an event is aimed at a place on screen, e.g. depends on coordinates

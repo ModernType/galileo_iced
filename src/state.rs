@@ -6,16 +6,18 @@
 //! [`MapWidget`](crate::MapWidget) from `view`.
 
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use galileo::control::{
-    EventPropagation, EventProcessor, MapController, UserEvent, UserEventHandler,
+    EventProcessor, EventPropagation, MapController, UserEvent, UserEventHandler,
 };
 use galileo::galileo_types::cartesian::{CartesianPoint2d, Point2, Size as MapSize};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::galileo_types::geo::{GeoPoint, NewGeoPoint, Projection};
 use galileo::layer::attribution::Attribution;
+use galileo::layer::feature_layer::FeatureLayerOptions;
 use galileo::render::WgpuRenderer;
 use galileo::{Map, MapView, Messenger};
 use iced_core::Point;
@@ -23,6 +25,9 @@ use iced_futures::futures::channel::mpsc;
 use iced_futures::futures::{Stream, StreamExt};
 use iced_futures::{BoxStream, Subscription};
 use iced_wgpu::wgpu;
+
+use crate::feature::{LayerState, MapFeature, find_layer};
+use crate::symbol::Symbol;
 
 /// Minimum render target size. A zero-sized texture is invalid
 const MIN_SIZE: u32 = 1;
@@ -86,6 +91,65 @@ pub(crate) struct Handle {
     redraw_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
     runtime: TokioRuntime,
     handlers: Vec<Arc<dyn UserEventHandler>>,
+    messenger: IcedMessenger,
+}
+
+/// Identifies one feature layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LayerKey(usize);
+
+impl LayerKey {
+    fn next() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        // Only uniqueness matters, not ordering against other memory.
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Names a feature layer of a [`MapState`], and the type of its payload.
+pub struct FeatureLayerKey<T> {
+    pub(crate) key: LayerKey,
+    // `fn() -> T` keeps the key `Send + Sync` and `Copy` whatever `T` is.
+    _payload: PhantomData<fn() -> T>,
+}
+
+impl<T> FeatureLayerKey<T> {
+    fn new(key: LayerKey) -> Self {
+        Self {
+            key,
+            _payload: PhantomData,
+        }
+    }
+}
+
+// Spelled out: derives would demand the same traits of `T`.
+impl<T> Clone for FeatureLayerKey<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for FeatureLayerKey<T> {}
+
+impl<T> PartialEq for FeatureLayerKey<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl<T> Eq for FeatureLayerKey<T> {}
+
+impl<T> std::hash::Hash for FeatureLayerKey<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+impl<T> std::fmt::Debug for FeatureLayerKey<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FeatureLayerKey").field(&self.key).finish()
+    }
 }
 
 // Necessary to avoid overflow on auto-trait check
@@ -168,7 +232,7 @@ impl MapState {
 
         map.set_messenger(Some(messenger.clone()));
         for layer in map.layers_mut().iter_mut() {
-            layer.set_messenger(Arc::new(messenger.clone()));
+            layer.set_messenger(messenger.shared());
         }
 
         // Placeholder size; replaced on the first layout.
@@ -188,8 +252,147 @@ impl MapState {
                 redraw_rx: Mutex::new(Some(rx)),
                 runtime: TokioRuntime::acquire(),
                 handlers: handlers.into_iter().map(Into::into).collect(),
+                messenger,
             }),
         }
+    }
+
+    /// Adds a layer on top of the ones already in the map.
+    ///
+    /// Prefer this to `with_map_mut(|map| map.layers_mut().push(..))`: galileo
+    /// does not hand a layer the map's messenger when it is pushed, and a layer
+    /// without one never asks iced to redraw.
+    pub fn add_layer(&self, mut layer: impl galileo::layer::Layer + 'static) {
+        layer.set_messenger(self.handle.messenger.shared());
+
+        self.with_map_mut(|map| map.layers_mut().push(layer));
+    }
+
+    /// Adds a layer of geometry drawn with `symbol`, and returns the key that
+    /// names it.
+    ///
+    /// Reach the features through [`feature_layer`](Self::feature_layer), and
+    /// attach a handler with [`Features`](crate::Features) in your `view`;
+    /// both take the returned key.
+    ///
+    /// ```no_run
+    /// # use galileo::{Color, MapBuilder};
+    /// # use galileo::galileo_types::latlon;
+    /// # use galileo::layer::feature_layer::symbol::CirclePointSymbol;
+    /// # use galileo_iced::{MapFeature, MapState};
+    /// # struct City { name: String }
+    /// # fn load() -> Vec<City> { vec![] }
+    /// # let state = MapState::new(MapBuilder::default().build());
+    /// let cities = state.add_feature_layer(
+    ///     load()
+    ///         .into_iter()
+    ///         .map(|city| MapFeature::point(latlon!(37.566, 126.978), city)),
+    ///     CirclePointSymbol::new(Color::RED, 10.0),
+    /// );
+    /// ```
+    pub fn add_feature_layer<T, S>(
+        &self,
+        features: impl IntoIterator<Item = MapFeature<T>>,
+        symbol: S,
+    ) -> FeatureLayerKey<T>
+    where
+        T: Send + Sync + 'static,
+        S: Symbol<T> + 'static,
+    {
+        self.add_feature_layer_with_options(features, symbol, FeatureLayerOptions::default())
+    }
+
+    /// [`add_feature_layer`](Self::add_feature_layer) with galileo's layer
+    /// options set.
+    pub fn add_feature_layer_with_options<T, S>(
+        &self,
+        features: impl IntoIterator<Item = MapFeature<T>>,
+        symbol: S,
+        options: FeatureLayerOptions,
+    ) -> FeatureLayerKey<T>
+    where
+        T: Send + Sync + 'static,
+        S: Symbol<T> + 'static,
+    {
+        let features = features.into_iter().collect();
+        let key = LayerKey::next();
+
+        self.add_layer(LayerState::new(key, features, symbol, options));
+
+        FeatureLayerKey::new(key)
+    }
+
+    /// Modifies a feature layer if it still exists
+    pub fn feature_layer<T, R>(
+        &self,
+        key: FeatureLayerKey<T>,
+        f: impl FnOnce(&mut LayerState<T>) -> R,
+    ) -> Option<R>
+    where
+        T: Send + Sync + 'static,
+    {
+        let (result, dirty) = {
+            let mut inner = self.handle.lock();
+            let (_, layer) = find_layer::<T>(inner.map.layers_mut(), key.key)?;
+            let result = f(layer);
+
+            (result, layer.take_dirty())
+        };
+
+        if dirty {
+            self.request_redraw();
+        }
+
+        Some(result)
+    }
+
+    /// Shows or hides a whole feature layer. A hidden layer is not drawn and
+    /// its features are not hit.
+    pub fn set_layer_visible<T>(&self, key: FeatureLayerKey<T>, visible: bool)
+    where
+        T: Send + Sync + 'static,
+    {
+        let changed = {
+            let mut inner = self.handle.lock();
+            let layers = inner.map.layers_mut();
+
+            match find_layer::<T>(layers, key.key) {
+                Some((index, _)) => {
+                    if visible {
+                        layers.show(index);
+                    } else {
+                        layers.hide(index);
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+
+        if changed {
+            self.request_redraw();
+        }
+    }
+
+    /// Takes a feature layer out of the map. Returns whether it was there.
+    pub fn remove_feature_layer<T>(&self, key: FeatureLayerKey<T>) -> bool
+    where
+        T: Send + Sync + 'static,
+    {
+        let removed = {
+            let mut inner = self.handle.lock();
+            let layers = inner.map.layers_mut();
+
+            find_layer::<T>(layers, key.key)
+                .map(|(index, _)| index)
+                .map(|index| layers.remove(index))
+        };
+
+        if removed.is_some() {
+            self.request_redraw();
+        }
+
+        removed.is_some()
     }
 
     pub(crate) fn event_processor(&self) -> EventProcessor {
@@ -445,6 +648,12 @@ pub fn unproject(view: &MapView, point: Point) -> Option<GeoPoint2d> {
 struct IcedMessenger {
     needs_redraw: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<()>,
+}
+
+impl IcedMessenger {
+    fn shared(&self) -> Arc<dyn Messenger> {
+        Arc::new(self.clone())
+    }
 }
 
 impl Messenger for IcedMessenger {
