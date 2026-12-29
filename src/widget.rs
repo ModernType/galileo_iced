@@ -9,15 +9,15 @@ use galileo::{LayerCollection, MapView};
 use iced_core::widget::tree::{self, Tree};
 use iced_core::widget::{Id, Meta, Operation};
 use iced_core::{
-    Event, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget, alignment, layout, mouse,
-    overlay, renderer, touch,
+    Border, Color, Event, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget, alignment,
+    layout, mouse, overlay, renderer, touch,
 };
 
 use galileo::layer::feature_layer::FeatureId;
 
 use crate::controls::{
-    self, Binding, CLICK_DURATION, Context, DRAG_DISTANCE, Phase, Recognized, Recognizer,
-    ViewLimits, matching,
+    self, Binding, CLICK_DURATION, Context, DRAG_DISTANCE, MapAction, Phase, Recognized,
+    Recognizer, Selection, ViewLimits, matching,
 };
 use crate::feature::HitContext;
 use crate::interaction::{
@@ -84,6 +84,9 @@ pub struct MapWidget<Message, W> {
     children: Vec<W>,
     features: Vec<Box<dyn FeatureDispatch<Message>>>,
 }
+
+const SELECTION_FILL: Color = Color::from_rgba(0.2, 0.5, 1.0, 0.15);
+const SELECTION_BORDER: Color = Color::from_rgba(0.2, 0.5, 1.0, 0.9);
 
 /// A feature of one attached layer.
 type Target = (LayerKey, FeatureId);
@@ -777,6 +780,8 @@ impl<Message, W> MapWidget<Message, W> {
             return;
         }
 
+        self.track_selection(ws, &gesture, shell);
+
         if gesture.phase != Phase::Change {
             self.publish(&gesture, gesture.phase, &self.state.view(), shell);
             return;
@@ -787,9 +792,10 @@ impl<Message, W> MapWidget<Message, W> {
         let view = self.state.with_map_mut_silent(|map| {
             let next = controls::apply(map.view(), &bindings, &gesture, &self.limits);
 
-            // `set_view` notifies the messenger, so the redraw flag is set
-            // and `update` asks for a frame.
-            map.set_view(next.clone());
+            if view_changed(&next, map.view()) {
+                map.set_view(next.clone());
+            }
+
             next
         });
 
@@ -798,6 +804,46 @@ impl<Message, W> MapWidget<Message, W> {
                 shell.publish(message);
             }
         }
+    }
+
+    fn track_selection(
+        &self,
+        ws: &mut WidgetState,
+        gesture: &Recognized,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let selects: Vec<_> = matching(&self.controls, gesture)
+            .into_iter()
+            .filter(|binding| binding.action() == MapAction::Select)
+            .collect();
+
+        if selects.is_empty() {
+            return;
+        }
+
+        match gesture.phase {
+            Phase::Start => ws.selecting = Some((gesture.at, gesture.at)),
+            Phase::Change => {
+                if let Some((_, corner)) = &mut ws.selecting {
+                    *corner = gesture.at;
+                }
+            }
+            Phase::End => {
+                let Some((start, corner)) = ws.selecting.take() else {
+                    return;
+                };
+
+                let selection = Selection::between(start, corner);
+
+                for binding in selects {
+                    if let Some(message) = binding.select(&selection) {
+                        shell.publish(message);
+                    }
+                }
+            }
+        }
+
+        shell.request_redraw();
     }
 
     fn run_step(&self, ws: &mut WidgetState, step: Recognized, shell: &mut Shell<'_, Message>) {
@@ -853,6 +899,9 @@ struct WidgetState {
     /// The feature the pointer is over.
     hover: Option<Target>,
     pending_click: Option<PendingClick>,
+    /// The corners of a selection box being drawn: where the drag started,
+    /// and where the pointer is.
+    selecting: Option<(Point, Point)>,
 }
 
 /// A feature click not yet reported, because its layer waits for double
@@ -904,6 +953,7 @@ where
             animation: None,
             hover: None,
             pending_click: None,
+            selecting: None,
         })
     }
 
@@ -1120,6 +1170,10 @@ where
 
         let ws = tree.state.downcast_ref::<WidgetState>();
 
+        if ws.selecting.is_some() {
+            return mouse::Interaction::Crosshair;
+        }
+
         // A pan in progress keeps its cursor, even over a feature.
         if ws.recognizer.is_dragging() {
             return if self.grab_cursor {
@@ -1175,11 +1229,35 @@ where
             },
         );
 
-        if self.children.is_empty() {
+        let selecting = tree.state.downcast_ref::<WidgetState>().selecting;
+
+        if self.children.is_empty() && selecting.is_none() {
             return;
         }
 
         renderer.with_layer(visible, |renderer| {
+            // Over the map, under the pins, which stay on top of everything.
+            if let Some((start, corner)) = selecting {
+                let rect = Selection::between(start, corner).rect;
+
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: rect.x + bounds.x,
+                            y: rect.y + bounds.y,
+                            ..rect
+                        },
+                        border: Border {
+                            color: SELECTION_BORDER,
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    SELECTION_FILL,
+                );
+            }
+
             for (element, (layout, tree)) in self.children.iter().zip(layout.iter(&tree.children)) {
                 if !layout.bounds().intersects(&visible) {
                     continue;

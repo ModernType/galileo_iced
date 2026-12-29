@@ -14,9 +14,9 @@ A [Galileo](https://github.com/Maximkaaa/galileo) map widget for [iced](https://
 
 ```sh
 cargo run --example many_pins                    # the widget under a thousand pinned children
-cargo run --example features                     # feature layers: 2000 clickable points and a polygon
+cargo run --example features                     # feature layers: 2000 clickable points and a polygon, Shift+drag box selection
 cargo run --example controls                     # rebinding map actions, keys, double click, a static mode
-cargo test                                       # gesture recognition, bindings and view arithmetic (src/controls/)
+cargo test                                       # gesture recognition, bindings, view arithmetic (src/controls/), box selection (src/state.rs)
 cargo test --lib a_drag_starts_changes_and_ends  # a single test
 cargo run --example screenshot -- /tmp/map.png   # renders, reads the frame back through iced::window::screenshot, writes a PNG
 cargo clippy --all-targets
@@ -40,7 +40,7 @@ One job each:
 - `src/feature.rs` — `LayerState`, `MapFeature`, `HitArea` and hit testing against galileo's `FeatureLayer`.
 - `src/symbol.rs` — the crate's own `Symbol` trait (draws *and* reports a hit area), its impls for galileo's built-in symbols, `WithHitArea` and `ImageSymbol`.
 - `src/interaction.rs` — `Features`, the per-layer handlers, and the type-erased dispatch the widget holds.
-- `src/controls/mod.rs` — `Pan` / `Rotate` / `Tilt` / `Zoom`, `Binding`, `MapAction`, `ViewLimits`, and the view arithmetic each action applies.
+- `src/controls/mod.rs` — `Pan` / `Rotate` / `Tilt` / `Zoom` / `Select` (+ `Selection`), `Binding`, `MapAction`, `ViewLimits`, and the view arithmetic each action applies.
 - `src/controls/input.rs` — the public `input` module: the `Motion` / `Scalar` / `Trigger` kinds, the input types and their adapters.
 - `src/controls/recognizer.rs` — the gesture `Recognizer` and its `Recognized` events.
 
@@ -116,6 +116,10 @@ The trait is handed **only the payload**. The rest of the feature stays with the
 - `FeatureDispatch::hit` returns `None` outright when no handler and no `interaction` is set, which keeps a purely decorative layer off the pointer path.
 - Hit testing projects against `view.with_size(bounds)`, not the map's own size, for the same reason `layout` does.
 
+#### Box selection
+
+`MapState::features_in(key, rect)` returns the ids of the visible features whose hit area **touches** `rect` (widget-local logical px), in drawing order — `LayerState::in_rect`. It uses the same `hit_area` as clicking (symbol area, padding, `with_hit_area` override, HiDPI scaling), so what a box selects is what a click would hit. Points and rects go through `Projector::project_unclipped`, not `project`: a dot just past the viewport edge whose radius reaches into the box still counts, but positions behind the camera are still rejected. Geometry is tested **in screen space** here (unlike click hit testing): the cached map-CRS projection goes through `Projector::map_to_screen`. It counts when a vertex is inside the box (grown by the tolerance), when an edge crosses it (Liang–Barsky), or, for a polygon, when the box centre is inside the fill (even-odd, so holes are holes). Vertices behind the camera break a line, and a polygon with any vertex behind the camera skips the fill test. It locks the map, so it must not be called from a feature handler; the `state::tests` cover it end to end.
+
 #### Feature events
 
 `update` dispatches features after the pinned children and **before** the map: pins draw over the map primitive so they stay on top, and a pin that levitates the cursor hides the feature underneath exactly as it hides the map.
@@ -160,7 +164,7 @@ Reporting on pointer movement alone is enough for a readout because dragging and
 
 ### Controls
 
-The widget recognises gestures itself and applies them through **bindings**: `Pan::with(input)`, `Rotate::with(..)`, `Tilt::with(..)`, `Zoom::with(..)` each make a `Binding<Message>`, which carries optional `on_start` / `on_change` / `on_end` messages. **A new `MapWidget` is static** (no bindings). `.default_controls()` appends every action's defaults (Left drag / one finger / pinch centre pan, Right drag rotates and tilts, wheel and pinch zoom) — appended, so bindings added before it win; `.controls(..)` replaces the set, `.bind(..)` adds one, `.unbind(action)` drops an action. Every example and `../map_view` call `.default_controls()`. `docs/controls-plan.md` records the design.
+The widget recognises gestures itself and applies them through **bindings**: `Pan::with(input)`, `Rotate::with(..)`, `Tilt::with(..)`, `Zoom::with(..)` (and `Select::with(input, on_select)`, see below) each make a `Binding<Message>`, which carries optional `on_start` / `on_change` / `on_end` messages. **A new `MapWidget` is static** (no bindings). `.default_controls()` appends every action's defaults (Left drag / one finger / pinch centre pan, Right drag rotates and tilts, wheel and pinch zoom) — appended, so bindings added before it win; `.controls(..)` replaces the set, `.bind(..)` adds one, `.unbind(action)` drops an action. Every example and `../map_view` call `.default_controls()`. `docs/controls-plan.md` records the design.
 
 Why not galileo's `EventProcessor` + `MapController`: the controller hardcodes Left/Other = pan, Right = rotate, neither sees keyboard modifiers, and iced's Back/Forward/`Other(n)` collapse into galileo's `MouseButton::Other` — which panned the map. Things to know:
 
@@ -174,6 +178,7 @@ Why not galileo's `EventProcessor` + `MapController`: the controller hardcodes L
 - **Capture is narrower than before**: a press is captured only if some binding could use that button, the wheel only if a binding matches the held modifiers, cursor moves only during a drag. Unbound input reaches the widgets around the map — that is how Ctrl+wheel-only zoom lets a plain wheel scroll the page.
 - Key bindings need focus: a press on the map focuses it, a press elsewhere unfocuses it. The widget registers as `Focusable` (via `operate`) **only when a key is bound**, so Tab cycling does not stop on an ordinary map.
 - `ViewLimits` (on the widget) clamps interaction only, never `MapState::set_view`. It restates galileo's private `adjust_target_view`. `Zoom` clamps the *factor* before zooming around the anchor; clamping the resulting resolution would leave the position moved toward the anchor, and a zoom held at the limit would pan.
+- `Select::with(motion, |sel| msg)` is the fifth action (`MapAction::Select`, last in order). `SelectBy::apply` returns `None`, so a Select-only drag never moves the view, and `run_gesture` calls `set_view` only when the view actually changed. Otherwise every select drag would notify the messenger for nothing. The widget tracks the band in `WidgetState::selecting` (start corner, current corner), draws it with `fill_quad` inside the children's `with_layer` and below the pins, shows `Crosshair` meanwhile, and publishes `Binding::select(&Selection)` once, at `Phase::End`. `Selection::rect` is normalised. Selection is not in `default_controls()`; binding it to the same trigger as `Pan` runs both.
 - galileo's `MapView::zoom` is `pub(crate)`; `controls::zoom` restates it through the public `with_resolution` + `translate`, and zooms around the centre where galileo would lose the position (anchor above the horizon).
 - A click is a release within `CLICK_DURATION` (500 ms) whose press never travelled more than `DRAG_DISTANCE` — a running maximum in `MouseDrag::travelled`, tracked even for a button no drag is bound to, so a press that wandered off and came back is not a click. Only clicks count toward a double click, and both halves of a double click are also `Click`s.
 - A click or double click that a feature claims (a feature's `Clicked` or `on_double_click` answered) is not half of a map double click. The first click of a map double click still reports `on_click`, as in iced.

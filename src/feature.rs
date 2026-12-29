@@ -461,6 +461,249 @@ impl<T: Send + Sync + 'static> LayerState<T> {
     }
 }
 
+impl<T: Send + Sync + 'static> LayerState<T> {
+    /// The features whose hit areas touch `rect`
+    pub(crate) fn in_rect(
+        &mut self,
+        projector: &Projector,
+        view: &MapView,
+        rect: Rectangle,
+    ) -> Vec<FeatureId> {
+        let Self {
+            layer,
+            symbol,
+            hit_tolerance,
+            ..
+        } = self;
+        let dpi_scale_factor = view.dpi_scale_factor();
+
+        layer
+            .features_mut()
+            .iter_mut()
+            .filter(|(_, feature)| !feature.hidden)
+            .filter_map(|(id, feature)| {
+                let area = feature.hit_area(&**symbol, *hit_tolerance, dpi_scale_factor);
+
+                touches(feature, area, projector, view, rect).then_some(id)
+            })
+            .collect()
+    }
+}
+
+fn touches<T>(
+    feature: &mut MapFeature<T>,
+    area: HitArea,
+    projector: &Projector,
+    view: &MapView,
+    rect: Rectangle,
+) -> bool {
+    // Unclipped: a dot just outside the viewport whose radius reaches into
+    // the box still counts. Only positions behind the camera are dropped.
+    let screen = |feature: &MapFeature<T>| {
+        points(&feature.geometry)
+            .filter_map(|p| projector.project_unclipped(&p))
+            .collect::<Vec<_>>()
+    };
+
+    match area {
+        HitArea::None => false,
+        HitArea::Point { radius } => screen(feature)
+            .into_iter()
+            .any(|point| distance_to(rect, point) <= radius),
+        HitArea::Rect(area) => screen(feature).into_iter().any(|point| {
+            overlaps(
+                rect,
+                Rectangle {
+                    x: point.x + area.x,
+                    y: point.y + area.y,
+                    ..area
+                },
+            )
+        }),
+        HitArea::Geometry { tolerance } => {
+            let Some(projected) = feature.projected(view.crs()) else {
+                return false;
+            };
+
+            geometry_touches(&projected.geometry, projector, grow(rect, tolerance))
+        }
+    }
+}
+
+fn geometry_touches(geometry: &Geom<Point2>, projector: &Projector, rect: Rectangle) -> bool {
+    use galileo::galileo_types::{Contour, MultiContour, MultiPoint, MultiPolygon, Polygon};
+
+    let screen = |point: Point2| projector.map_to_screen(&point);
+
+    match geometry {
+        Geom::Point(point) => screen(*point).is_some_and(|p| contains(rect, p)),
+        Geom::MultiPoint(points) => points
+            .iter_points()
+            .any(|point| screen(point).is_some_and(|p| contains(rect, p))),
+        Geom::Contour(contour) => {
+            path_touches(contour.iter_points().map(screen), contour.is_closed(), rect)
+        }
+        Geom::MultiContour(contours) => contours.contours().any(|contour| {
+            path_touches(contour.iter_points().map(screen), contour.is_closed(), rect)
+        }),
+        Geom::Polygon(polygon) => polygon_touches(
+            polygon
+                .iter_contours()
+                .map(|ring| ring.iter_points().map(screen).collect()),
+            rect,
+        ),
+        Geom::MultiPolygon(polygons) => polygons.polygons().any(|polygon| {
+            polygon_touches(
+                polygon
+                    .iter_contours()
+                    .map(|ring| ring.iter_points().map(screen).collect()),
+                rect,
+            )
+        }),
+    }
+}
+
+fn path_touches(
+    points: impl Iterator<Item = Option<Point>>,
+    closed: bool,
+    rect: Rectangle,
+) -> bool {
+    let points: Vec<Option<Point>> = points.collect();
+
+    if points.iter().flatten().any(|&p| contains(rect, p)) {
+        return true;
+    }
+
+    let closing = closed
+        .then(|| {
+            (
+                points.last().copied().flatten(),
+                points.first().copied().flatten(),
+            )
+        })
+        .into_iter();
+
+    points
+        .windows(2)
+        .map(|pair| (pair[0], pair[1]))
+        .chain(closing)
+        .any(|segment| match segment {
+            (Some(a), Some(b)) => segment_crosses(rect, a, b),
+            _ => false,
+        })
+}
+
+fn polygon_touches(rings: impl Iterator<Item = Vec<Option<Point>>>, rect: Rectangle) -> bool {
+    let rings: Vec<Vec<Option<Point>>> = rings.collect();
+
+    if rings
+        .iter()
+        .any(|ring| path_touches(ring.iter().copied(), true, rect))
+    {
+        return true;
+    }
+
+    let Some(rings) = rings
+        .iter()
+        .map(|ring| ring.iter().copied().collect::<Option<Vec<Point>>>())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+
+    inside(&rings, rect.center())
+}
+
+fn inside(rings: &[Vec<Point>], point: Point) -> bool {
+    let mut inside = false;
+
+    for ring in rings {
+        let Some(&last) = ring.last() else {
+            continue;
+        };
+
+        let mut previous = last;
+
+        for &current in ring {
+            if (current.y > point.y) != (previous.y > point.y)
+                && point.x
+                    < (previous.x - current.x) * (point.y - current.y) / (previous.y - current.y)
+                        + current.x
+            {
+                inside = !inside;
+            }
+
+            previous = current;
+        }
+    }
+
+    inside
+}
+
+fn segment_crosses(rect: Rectangle, a: Point, b: Point) -> bool {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+
+    for (p, q) in [
+        (-dx, a.x - rect.x),
+        (dx, rect.x + rect.width - a.x),
+        (-dy, a.y - rect.y),
+        (dy, rect.y + rect.height - a.y),
+    ] {
+        if p == 0.0 {
+            // Parallel to this edge: outside it means no crossing at all.
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn contains(rect: Rectangle, point: Point) -> bool {
+    point.x >= rect.x
+        && point.x <= rect.x + rect.width
+        && point.y >= rect.y
+        && point.y <= rect.y + rect.height
+}
+
+fn overlaps(a: Rectangle, b: Rectangle) -> bool {
+    a.x <= b.x + b.width && b.x <= a.x + a.width && a.y <= b.y + b.height && b.y <= a.y + a.height
+}
+
+fn distance_to(rect: Rectangle, point: Point) -> f32 {
+    let dx = (rect.x - point.x)
+        .max(point.x - (rect.x + rect.width))
+        .max(0.0);
+    let dy = (rect.y - point.y)
+        .max(point.y - (rect.y + rect.height))
+        .max(0.0);
+
+    dx.hypot(dy)
+}
+
+fn grow(rect: Rectangle, by: f32) -> Rectangle {
+    Rectangle {
+        x: rect.x - by,
+        y: rect.y - by,
+        width: rect.width + 2.0 * by,
+        height: rect.height + 2.0 * by,
+    }
+}
+
 pub(crate) fn find_visible_layer<T: Send + Sync + 'static>(
     layers: &mut LayerCollection,
     key: LayerKey,

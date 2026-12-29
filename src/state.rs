@@ -13,16 +13,16 @@ use galileo::galileo_types::cartesian::{CartesianPoint2d, Point2, Size as MapSiz
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::galileo_types::geo::{GeoPoint, NewGeoPoint, Projection};
 use galileo::layer::attribution::Attribution;
-use galileo::layer::feature_layer::FeatureLayerOptions;
+use galileo::layer::feature_layer::{FeatureId, FeatureLayerOptions};
 use galileo::render::WgpuRenderer;
 use galileo::{Map, MapView, Messenger};
-use iced_core::Point;
+use iced_core::{Point, Rectangle};
 use iced_futures::futures::channel::mpsc;
 use iced_futures::futures::{Stream, StreamExt};
 use iced_futures::{BoxStream, Subscription};
 use iced_wgpu::wgpu;
 
-use crate::feature::{LayerState, MapFeature, find_layer};
+use crate::feature::{LayerState, MapFeature, find_layer, find_visible_layer};
 use crate::symbol::Symbol;
 
 /// Minimum render target size. A zero-sized texture is invalid
@@ -367,6 +367,27 @@ impl MapState {
         removed.is_some()
     }
 
+    /// The features of a layer whose hit areas touch `rect`. `rect` is in logical pixels from the widget's top left corner, as
+    /// [`Selection::rect`](crate::Selection::rect) is
+    pub fn features_in<T>(&self, key: FeatureLayerKey<T>, rect: Rectangle) -> Vec<FeatureId>
+    where
+        T: Send + Sync + 'static,
+    {
+        // Silent: filling the projected-geometry cache is not a change worth
+        // a frame.
+        self.with_map_mut_silent(|map| {
+            let view = map.view().clone();
+
+            let Some(projector) = Projector::new(&view) else {
+                return Vec::new();
+            };
+
+            find_visible_layer::<T>(map.layers_mut(), key.key)
+                .map(|layer| layer.in_rect(&projector, &view, rect))
+                .unwrap_or_default()
+        })
+    }
+
     /// Gives read access to the underlying map
     pub fn with_map<R>(&self, f: impl FnOnce(&Map) -> R) -> R {
         f(&self.handle.lock().map)
@@ -558,9 +579,27 @@ impl Projector {
     /// Projects `position`, in logical pixels relative to the widget's top
     /// left corner, or `None` when it is not on screen.
     pub fn project(&self, position: &impl GeoPoint<Num = f64>) -> Option<Point> {
+        let point = self.project_unclipped(position)?;
+
+        let (width, height) = (self.size.width() as f32, self.size.height() as f32);
+
+        if point.x < 0.0 || point.x > width || point.y < 0.0 || point.y > height {
+            return None;
+        }
+
+        Some(point)
+    }
+
+    pub(crate) fn project_unclipped(&self, position: &impl GeoPoint<Num = f64>) -> Option<Point> {
         let geo = GeoPoint2d::latlon(position.lat(), position.lon());
         let map = self.projection.project(&geo)?;
 
+        self.map_to_screen(&map)
+    }
+
+    /// Projects a point already in the view's CRS, the way geometry is cached
+    /// on features. Not clipped to the viewport; `None` behind the camera.
+    pub(crate) fn map_to_screen(&self, map: &Point2) -> Option<Point> {
         let (x, y) = (map.x(), map.y());
         let apply = |row: [f64; 3]| row[0] * x + row[1] * y + row[2];
 
@@ -576,14 +615,6 @@ impl Projector {
 
         let screen_x = (apply(self.x) / w + 1.0) * self.size.width() / 2.0;
         let screen_y = (1.0 - apply(self.y) / w) * self.size.height() / 2.0;
-
-        if screen_x < 0.0
-            || screen_x > self.size.width()
-            || screen_y < 0.0
-            || screen_y > self.size.height()
-        {
-            return None;
-        }
 
         Some(Point::new(screen_x as f32, screen_y as f32))
     }

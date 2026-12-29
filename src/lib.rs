@@ -12,7 +12,8 @@ mod widget;
 pub use galileo;
 
 pub use controls::{
-    Binding, MapAction, Pan, Rotate, Tilt, ViewLimits, Zoom, default_controls, input,
+    Binding, MapAction, Pan, Rotate, Select, Selection, Tilt, ViewLimits, Zoom, default_controls,
+    input,
 };
 pub use feature::{HitArea, LayerState, MapFeature};
 pub use interaction::{FeatureEvent, FeatureHit, Features};

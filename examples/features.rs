@@ -1,7 +1,8 @@
 //! Geometry and symbols on the map, with handlers attached to the features.
 //!
 //! Two thousand clickable points and one polygon, all drawn by galileo rather
-//! than by iced widgets.
+//! than by iced widgets. Click a point to toggle it; Shift + drag a box to
+//! select every point inside it.
 
 use galileo::galileo_types::cartesian::Point3;
 use galileo::galileo_types::geo::impls::GeoPoint2d;
@@ -14,9 +15,12 @@ use galileo::layer::raster_tile_layer::RasterTileLayerBuilder;
 use galileo::render::point_paint::PointPaint;
 use galileo::render::render_bundle::RenderBundle;
 use galileo::{Color, Map, MapBuilder};
+use galileo_iced::input::drag;
 use galileo_iced::{
-    FeatureEvent, FeatureLayerKey, Features, HitArea, MapFeature, MapState, MapWidget, Symbol,
+    FeatureEvent, FeatureLayerKey, Features, HitArea, MapFeature, MapState, MapWidget, Select,
+    Selection, Symbol,
 };
+use iced::keyboard::Modifiers;
 use iced::widget::{column, container, row, space, stack, text};
 use iced::{Element, Length, Subscription, Widget, mouse};
 
@@ -54,6 +58,7 @@ enum Message {
     Clicked(FeatureId),
     DoubleClicked(String),
     Hovered(Option<String>),
+    Selected(Selection),
 }
 
 impl App {
@@ -124,23 +129,45 @@ impl App {
             }
             Message::DoubleClicked(name) => self.clicked = Some(format!("{name} double-clicked")),
             Message::Hovered(name) => self.hovered = name,
+            Message::Selected(selection) => {
+                let ids = self.map.features_in(self.places, selection.rect);
+
+                self.map.feature_layer(self.places, |layer| {
+                    let previous: Vec<FeatureId> = layer
+                        .iter()
+                        .filter(|(_, feature)| feature.data().selected)
+                        .map(|(id, _)| id)
+                        .collect();
+
+                    layer.modify_many(&previous, |feature| feature.data_mut().selected = false);
+                    layer.modify_many(&ids, |feature| feature.data_mut().selected = true);
+                });
+
+                self.clicked = Some(format!("{} places selected", ids.len()));
+            }
         }
     }
 
     fn view(&self) -> impl Widget<Message> + '_ {
-        let map = MapWidget::new(&self.map).default_controls().features(
-            Features::new(self.places)
-                .on_event(|event| match event {
-                    FeatureEvent::Clicked(hit) => Some(Message::Clicked(hit.id)),
-                    FeatureEvent::Entered(hit) => {
-                        Some(Message::Hovered(Some(hit.data.name.clone())))
-                    }
-                    FeatureEvent::Exited(_) => Some(Message::Hovered(None)),
-                    _ => None,
-                })
-                .on_double_click(|hit| Some(Message::DoubleClicked(hit.data.name.clone())))
-                .interaction(mouse::Interaction::Pointer),
-        );
+        let map = MapWidget::new(&self.map)
+            .default_controls()
+            .bind(Select::with(
+                drag((Modifiers::SHIFT, mouse::Button::Left)),
+                |selection| Message::Selected(*selection),
+            ))
+            .features(
+                Features::new(self.places)
+                    .on_event(|event| match event {
+                        FeatureEvent::Clicked(hit) => Some(Message::Clicked(hit.id)),
+                        FeatureEvent::Entered(hit) => {
+                            Some(Message::Hovered(Some(hit.data.name.clone())))
+                        }
+                        FeatureEvent::Exited(_) => Some(Message::Hovered(None)),
+                        _ => None,
+                    })
+                    .on_double_click(|hit| Some(Message::DoubleClicked(hit.data.name.clone())))
+                    .interaction(mouse::Interaction::Pointer),
+            );
 
         let status = row![
             text(self.hovered.as_deref().unwrap_or("—")),

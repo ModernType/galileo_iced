@@ -4,7 +4,7 @@ mod recognizer;
 
 use galileo::MapView;
 use galileo::galileo_types::cartesian::{CartesianPoint2d, CartesianPoint3d, Point2, Vector2};
-use iced_core::{Point, Vector, mouse};
+use iced_core::{Point, Rectangle, Vector, mouse};
 
 use input::{Input, Motion, Scalar, drag, pinch, touch_drag, wheel};
 use sealed::{Detect, Info, ReadMotion, ReadScalar};
@@ -53,6 +53,8 @@ pub enum MapAction {
     Tilt,
     /// [`Zoom`]
     Zoom,
+    /// [`Select`]
+    Select,
 }
 
 /// Moves the map with a [`Motion`]: the content follows it, in logical pixels.
@@ -199,6 +201,42 @@ impl Zoom {
     }
 }
 
+/// Draws a selection box with a drag
+#[derive(Debug, Clone, Copy)]
+pub struct Select;
+
+impl Select {
+    /// Binds box selection to `input`
+    pub fn with<Message>(
+        input: impl Motion,
+        on_select: impl Fn(&Selection) -> Message + 'static,
+    ) -> Binding<Message> {
+        let mut binding = Binding::new(SelectBy(Box::new(input)));
+        binding.on_select = Some(Box::new(on_select));
+        binding
+    }
+}
+
+/// A box the user drew with a [`Select`] binding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Selection {
+    /// The box in logical pixels from the widget's top left corner
+    pub rect: Rectangle,
+}
+
+impl Selection {
+    pub(crate) fn between(a: Point, b: Point) -> Self {
+        Self {
+            rect: Rectangle {
+                x: a.x.min(b.x),
+                y: a.y.min(b.y),
+                width: (a.x - b.x).abs(),
+                height: (a.y - b.y).abs(),
+            },
+        }
+    }
+}
+
 /// Every action's `default_controls`: what
 /// [`MapWidget::default_controls`](crate::MapWidget::default_controls) adds.
 /// A widget starts with none.
@@ -224,6 +262,21 @@ struct PanBy(Box<dyn ReadMotion>);
 struct RotateBy(Box<dyn ReadScalar>);
 struct TiltBy(Box<dyn ReadScalar>);
 struct ZoomBy(Box<dyn ReadScalar>);
+struct SelectBy(Box<dyn ReadMotion>);
+
+impl Act for SelectBy {
+    fn action(&self) -> MapAction {
+        MapAction::Select
+    }
+
+    fn input(&self) -> &dyn Detect {
+        &*self.0
+    }
+
+    fn apply(&self, _: &MapView, _: &Recognized, _: &ViewLimits) -> Option<MapView> {
+        None
+    }
+}
 
 impl Act for PanBy {
     fn action(&self) -> MapAction {
@@ -296,6 +349,7 @@ impl Act for ZoomBy {
 }
 
 type ViewHandler<Message> = Box<dyn Fn(&MapView) -> Message>;
+type SelectHandler<Message> = Box<dyn Fn(&Selection) -> Message>;
 
 /// An action bound to an input, with the messages it produces.
 ///
@@ -317,6 +371,7 @@ pub struct Binding<Message> {
     on_start: Option<ViewHandler<Message>>,
     on_change: Option<ViewHandler<Message>>,
     on_end: Option<ViewHandler<Message>>,
+    on_select: Option<SelectHandler<Message>>,
 }
 
 impl<Message> Binding<Message> {
@@ -326,7 +381,12 @@ impl<Message> Binding<Message> {
             on_start: None,
             on_change: None,
             on_end: None,
+            on_select: None,
         }
+    }
+
+    pub(crate) fn select(&self, selection: &Selection) -> Option<Message> {
+        self.on_select.as_ref().map(|f| f(selection))
     }
 
     /// The action this binding performs.

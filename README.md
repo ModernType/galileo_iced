@@ -76,6 +76,9 @@ fn view(state: &MapState) -> Element<'_, Message> {
 `Pan::with(key(..))` does not compile: a key measures nothing until it is given
 `.pixels(x, y)`.
 
+`Select` draws a selection box with a drag and reports it when the drag ends. You can use `MapState::features_in` or `LayerState::features_in` to retrieve features inside.
+Selection is not a part of `default_controls()`.
+
 ## Overlays
 
 `MapWidget::push` puts an ordinary iced widget to a geographic position.
