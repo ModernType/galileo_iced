@@ -37,7 +37,7 @@ impl App {
     fn update(&mut self, _message: Message) {}
 
     fn view(&self) -> Element<'_, Message> {
-        MapWidget::new(&self.map).into()
+        MapWidget::new(&self.map).default_controls().into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -48,6 +48,33 @@ impl App {
 
 The subscription is not optional: tiles load in the background, and without
 it iced has no reason to repaint when they arrive.
+
+A new `MapWidget` is static. `.default_controls()` gives it drag to pan,
+right drag to rotate and tilt, wheel and pinch to zoom.
+
+## Controls
+
+Actions that can be performed on the map can be bound to inputs registered by `iced`. You can do this by using the `MapWidget::bind()` method passing inside an action connected to the input.
+
+```
+use galileo_iced::input::*;
+
+fn view(state: &MapState) -> Element<'_, Message> {
+  MapWidget::new(state)
+    // Bindings before the defaults win over them.
+    .bind(Zoom::with(wheel_with(Modifiers::CTRL).scale(Zoom::PER_WHEEL_LINE))
+        .on_end(|view| Message::Zoomed(view.clone())))
+    .bind(Zoom::with(double_click(mouse::Button::Left).amount(1.0)))
+    .bind(Rotate::with(key(Key::Character("q".into())).amount(15f64.to_radians())))
+    .default_controls()
+    .unbind(MapAction::Rotate)
+    .view_limits(ViewLimits::default().no_tilt())
+    .into()
+}
+```
+
+`Pan::with(key(..))` does not compile: a key measures nothing until it is given
+`.pixels(x, y)`.
 
 ## Overlays
 

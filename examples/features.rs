@@ -128,7 +128,7 @@ impl App {
     }
 
     fn view(&self) -> impl Widget<Message> + '_ {
-        let map = MapWidget::new(&self.map).features(
+        let map = MapWidget::new(&self.map).default_controls().features(
             Features::new(self.places)
                 .on_event(|event| match event {
                     FeatureEvent::Clicked(hit) => Some(Message::Clicked(hit.id)),

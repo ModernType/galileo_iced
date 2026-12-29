@@ -1,7 +1,6 @@
 //! Shared state of a map widget.
 //!
-//! [`MapState`] owns the [`galileo::Map`], the galileo event processor and the
-//! GPU resources used to draw the map. It is a cheap handle (an `Arc` under the
+//! [`MapState`] owns the [`galileo::Map`] and the GPU resources used to draw the map. It is a cheap handle (an `Arc` under the
 //! hood): keep one in your application state, and hand clones to
 //! [`MapWidget`](crate::MapWidget) from `view`.
 
@@ -10,9 +9,6 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use galileo::control::{
-    EventProcessor, EventPropagation, MapController, UserEvent, UserEventHandler,
-};
 use galileo::galileo_types::cartesian::{CartesianPoint2d, Point2, Size as MapSize};
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::galileo_types::geo::{GeoPoint, NewGeoPoint, Projection};
@@ -90,7 +86,6 @@ pub(crate) struct Handle {
     /// Taken by the first [`MapState::redraw_subscription`] that runs.
     redraw_rx: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
     runtime: TokioRuntime,
-    handlers: Vec<Arc<dyn UserEventHandler>>,
     messenger: IcedMessenger,
 }
 
@@ -156,14 +151,6 @@ impl<T> std::fmt::Debug for FeatureLayerKey<T> {
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
-struct Shared(Arc<dyn UserEventHandler>);
-
-impl UserEventHandler for Shared {
-    fn handle(&self, event: &UserEvent, map: &mut Map) -> EventPropagation {
-        self.0.handle(event, map)
-    }
-}
-
 impl Handle {
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
         // A poisoned lock means a previous frame panicked. The map state is
@@ -205,22 +192,8 @@ impl std::fmt::Debug for MapState {
 }
 
 impl MapState {
-    /// Creates the state for `map` with the default [`MapController`], which
-    /// provides grab-to-pan, wheel zoom and rotation.
-    pub fn new(map: Map) -> Self {
-        Self::with_handlers(map, Vec::<Arc<dyn UserEventHandler>>::new())
-    }
-
-    /// Creates the state for `map` with extra event handlers. The handlers see events before the default [`MapController`]
-    ///
-    /// Accepts anything that converts into `Arc<dyn UserEventHandler>`, so
-    /// `Box<dyn UserEventHandler>` and `Arc<dyn UserEventHandler>` both work.
-    /// The handlers are shared by every widget displaying this map, so a
-    /// handler with interior state sees the events of all of them.
-    pub fn with_handlers<H>(mut map: Map, handlers: impl IntoIterator<Item = H>) -> Self
-    where
-        H: Into<Arc<dyn UserEventHandler>>,
-    {
+    /// Creates the state for `map`.
+    pub fn new(mut map: Map) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
         let (tx, rx) = mpsc::unbounded();
@@ -251,7 +224,6 @@ impl MapState {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 redraw_rx: Mutex::new(Some(rx)),
                 runtime: TokioRuntime::acquire(),
-                handlers: handlers.into_iter().map(Into::into).collect(),
                 messenger,
             }),
         }
@@ -393,19 +365,6 @@ impl MapState {
         }
 
         removed.is_some()
-    }
-
-    pub(crate) fn event_processor(&self) -> EventProcessor {
-        let mut events = EventProcessor::default();
-
-        for handler in &self.handle.handlers {
-            events.add_handler(Shared(handler.clone()));
-        }
-
-        // Added last so that custom handlers can consume events first
-        events.add_handler(MapController::default());
-
-        events
     }
 
     /// Gives read access to the underlying map

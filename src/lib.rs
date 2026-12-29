@@ -1,6 +1,7 @@
 #![doc = "README.md"]
 #![warn(missing_docs)]
 
+mod controls;
 mod feature;
 mod interaction;
 mod pipeline;
@@ -10,6 +11,9 @@ mod widget;
 
 pub use galileo;
 
+pub use controls::{
+    Binding, MapAction, Pan, Rotate, Tilt, ViewLimits, Zoom, default_controls, input,
+};
 pub use feature::{HitArea, LayerState, MapFeature};
 pub use interaction::{FeatureEvent, FeatureHit, Features};
 pub use state::{FeatureLayerKey, MapState, Projector, project, unproject};

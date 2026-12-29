@@ -15,8 +15,9 @@ A [Galileo](https://github.com/Maximkaaa/galileo) map widget for [iced](https://
 ```sh
 cargo run --example many_pins                    # the widget under a thousand pinned children
 cargo run --example features                     # feature layers: 2000 clickable points and a polygon
-cargo test                                       # input translation + a full drag-pans-the-map test
-cargo test --lib dragging_pans_the_map           # a single test
+cargo run --example controls                     # rebinding map actions, keys, double click, a static mode
+cargo test                                       # gesture recognition, bindings and view arithmetic (src/controls/)
+cargo test --lib a_drag_starts_changes_and_ends  # a single test
 cargo run --example screenshot -- /tmp/map.png   # renders, reads the frame back through iced::window::screenshot, writes a PNG
 cargo clippy --all-targets
 ```
@@ -39,6 +40,9 @@ One job each:
 - `src/feature.rs` — `LayerState`, `MapFeature`, `HitArea` and hit testing against galileo's `FeatureLayer`.
 - `src/symbol.rs` — the crate's own `Symbol` trait (draws *and* reports a hit area), its impls for galileo's built-in symbols, `WithHitArea` and `ImageSymbol`.
 - `src/interaction.rs` — `Features`, the per-layer handlers, and the type-erased dispatch the widget holds.
+- `src/controls/mod.rs` — `Pan` / `Rotate` / `Tilt` / `Zoom`, `Binding`, `MapAction`, `ViewLimits`, and the view arithmetic each action applies.
+- `src/controls/input.rs` — the public `input` module: the `Motion` / `Scalar` / `Trigger` kinds, the input types and their adapters.
+- `src/controls/recognizer.rs` — the gesture `Recognizer` and its `Recognized` events.
 
 ### Rendering: offscreen then blit
 
@@ -118,7 +122,7 @@ The trait is handed **only the payload**. The rest of the feature stays with the
 
 A press on a feature is **not** captured and does not levitate the cursor. A feature only claims the gesture at release, once it turns out to have been a click rather than a drag — so dragging from a feature pans and a wheel over one zooms. The cost is that a click may move the map by up to `CLICK_DISTANCE`, the same trade `on_click` already documents. A layer claims the click by returning `Some` for `FeatureEvent::Clicked`; then `publish_click` suppresses the widget's own `on_click` so one gesture yields one message. This is why press tracking was split out of `track_click` into `track_press` + `publish_click`: both halves need the same notion of what a click is, and the feature dispatch has to read the press before the release consumes it.
 
-Double clicks have their **own handler**, `Features::on_double_click`, and setting it is what makes the widget **wait**: a click on such a layer is held in `Controls::pending_click` for `DOUBLE_CLICK_WINDOW` (200 ms — shorter than iced's 300 ms because every single click on that layer pays it as latency). A second click on the same feature with the same button within the window and `DOUBLE_CLICK_DISTANCE` (6 px, iced's) runs only `on_double_click`; the first click is never reported. Otherwise `Clicked` goes out when the window closes: holding a click calls `shell.request_redraw_at(deadline)`, and `update` flushes it on that `RedrawRequested` (`flush_due_click`) — one wake-up, idle CPU stays 0%. Any release that is not a feature click, or a click this one does not complete, flushes a held click immediately. Layers without `on_double_click` report clicks at once.
+Double clicks have their **own handler**, `Features::on_double_click`, and setting it is what makes the widget **wait**: a click on such a layer is held in `WidgetState::pending_click` for `DOUBLE_CLICK_WINDOW` (200 ms — shorter than iced's 300 ms because every single click on that layer pays it as latency). A second click on the same feature with the same button within the window and `DOUBLE_CLICK_DISTANCE` (6 px, iced's) runs only `on_double_click`; the first click is never reported. Otherwise `Clicked` goes out when the window closes: holding a click calls `shell.request_redraw_at(deadline)`, and `update` flushes it on that `RedrawRequested` (`flush_due_click`) — one wake-up, idle CPU stays 0%. Any release that is not a feature click, or a click this one does not complete, flushes a held click immediately. Layers without `on_double_click` report clicks at once.
 
 - iced's `mouse::Click` is **not** used: it only labels clicks as they happen, with a hardcoded 300 ms, and cannot hold one back.
 - The pending click lives in `Controls`, **not** on `Features`, which is rebuilt by every `view()`.
@@ -127,17 +131,17 @@ Double clicks have their **own handler**, `Features::on_double_click`, and setti
 
 Hover is `Entered` / `Exited`, edge-triggered — only when the feature under the pointer *changes* — so a tooltip application is not woken by movement across one feature, matching how `publish_cursor` reports departure once. Moving straight from A to B is `Exited(A)` then `Entered(B)`. `Exited` carries only the id, so it needs no lock and still fires for a feature that was removed. On touch it follows a held finger, since there is no hover without contact.
 
-Hover is not hit-tested on pointer moves while the map is being dragged (the cursor shows `Grabbing` throughout, even over a feature); it catches up on the first move afterwards. `mouse_interaction` reads `Controls::hover` instead of hit-testing again, which would double the cost of every mouse move.
+Hover is not hit-tested on pointer moves while the map is being dragged (the cursor shows `Grabbing` throughout, even over a feature); it catches up on the first move afterwards. `mouse_interaction` reads `WidgetState::hover` instead of hit-testing again, which would double the cost of every mouse move.
 
 **Handlers run with the map locked**, which is what lets `FeatureHit` borrow the payload. std's `Mutex` is not re-entrant, so a handler — or a `feature_layer` closure — that called back into `MapState` (`view`, `set_view`, `unproject`, ...) would deadlock. That is documented on `Features` and `feature_layer`, and the whole point of carrying a `FeatureId` into a message is that the work happens in `update`. The crate itself must not trip on this either: `EventContext` unprojects the cursor from the `MapView` already in hand with the free `state::unproject`, never through `MapState::unproject`; `interaction::tests::a_handler_reading_the_position_does_not_deadlock` guards it.
 
 ### Clicks
 
-`MapWidget::on_click` reports a press and release that stayed within `click_duration` (500 ms) and `click_distance` (3 logical px); anything else was a drag and the map moved instead. `Controls::press` holds the button currently down, one at a time.
+`MapWidget::on_click` reports a press and release that stayed within `click_duration` (500 ms) and `click_distance` (3 logical px); anything else was a drag and the map moved instead. `WidgetState::press` holds the button currently down, one at a time.
 
-**This duplicates logic galileo already has, deliberately.** `EventProcessor` synthesises its own `UserEvent::Click` using `DRAG_THRESHOLD = 3.0` taxicab and `CLICK_TIMEOUT = 200 ms` — both hardcoded constants in `galileo/src/control/event_processor.rs`, with no way to configure them. Configurable thresholds were the requirement, so detection lives in the widget. Nothing is lost by ignoring galileo's version: `MapController` only logs `UserEvent::Click` and propagates it (`control/map.rs:338`).
+The click distance **is** the drag threshold (`CLICK_DISTANCE = controls::DRAG_DISTANCE`, 3 px euclidean): a press that travels further starts a drag in the `Recognizer`, so every gesture is exactly one of the two. galileo's `EventProcessor`, which used to recognise drags with its own hardcoded 3 px taxicab, is no longer used.
 
-The default distance is 3 px euclidean against galileo's 3 taxicab, so the two agree closely enough that a default-threshold click never visibly moves the map. Raising `click_distance` means clicks that also nudge it — that is the caller's trade to make, and it is documented on the method.
+Raising the click distance would mean clicks that also nudge the map — that is the caller's trade to make.
 
 Details worth keeping:
 
@@ -154,11 +158,31 @@ The two directions are **not exact inverses**, by about a quarter of a pixel. Ga
 
 Reporting on pointer movement alone is enough for a readout because dragging and wheel zooming both keep the same position under the pointer. It does go stale if the application moves the map itself through `set_view`.
 
+### Controls
+
+The widget recognises gestures itself and applies them through **bindings**: `Pan::with(input)`, `Rotate::with(..)`, `Tilt::with(..)`, `Zoom::with(..)` each make a `Binding<Message>`, which carries optional `on_start` / `on_change` / `on_end` messages. **A new `MapWidget` is static** (no bindings). `.default_controls()` appends every action's defaults (Left drag / one finger / pinch centre pan, Right drag rotates and tilts, wheel and pinch zoom) — appended, so bindings added before it win; `.controls(..)` replaces the set, `.bind(..)` adds one, `.unbind(action)` drops an action. Every example and `../map_view` call `.default_controls()`. `docs/controls-plan.md` records the design.
+
+Why not galileo's `EventProcessor` + `MapController`: the controller hardcodes Left/Other = pan, Right = rotate, neither sees keyboard modifiers, and iced's Back/Forward/`Other(n)` collapse into galileo's `MouseButton::Other` — which panned the map. Things to know:
+
+- **Inputs are typed by what they measure**, and each action accepts one kind: `Pan` takes a `Motion` (a 2D movement in px), `Rotate` / `Tilt` / `Zoom` take a `Scalar` (one number). Each action reads in one fixed unit — px, radians, radians, zoom levels (`resolution × 2^-levels`) — and every conversion is an adapter written into the binding: `Motion::x()` / `.y()` → `Scalar`, `Trigger::pixels(x, y)` → `Motion`, `Trigger::amount(v)` → `Scalar`, `Input::scale(k)` multiplies. Nothing is implied, so the defaults spell out galileo's rates (`Rotate::PER_PIXEL`, `Tilt::PER_PIXEL` = 0.005 rad/px, `Zoom::PER_WHEEL_LINE` = log2 1.2). The flip side: an unscaled `Scalar` is taken literally (`Rotate::with(drag(..).x())` turns a radian per pixel).
+- `.scale` lives on the shared base trait `Input`, not on `Motion` and `Scalar` separately: `Wheel` and `Pinch` are both kinds, so two `scale` methods would be ambiguous on them. `Scaled<I>` implements whichever kinds `I` does.
+- The kinds are **sealed**: they extend `controls::sealed::{Detect, ReadMotion, ReadScalar}`, public traits in a private module, because they read `Recognized` — the recognizer's private event vocabulary. Opening them to custom inputs means making that public. `#[diagnostic::on_unimplemented]` on `Motion` / `Scalar` tells a user with a wrong binding which adapter to add; the `compile_fail` doctests in `input.rs` pin the three classic mistakes.
+- Internals are trait objects, not enums: `Binding` holds a `Box<dyn Act>` (`PanBy(Box<dyn ReadMotion>)`, `RotateBy(Box<dyn ReadScalar>)`, ...). The recognizer emits `Recognized { kind, phase, at }`; a pinch is one event carrying both the centre movement (read by `Motion`) and the spread in zoom levels (read by `Scalar`), and a wheel tick carries both pixels and lines. The recognizer decides whether to start a drag, or capture an event, by asking the bindings `reacts(&event)` and `info()` (button pressed, drags, keys, touch).
+- **Per event, the first matching binding of each action wins**, and the matched actions are applied in `MapAction` order — `Pan` before `Zoom`, so a pinch's zoom anchor is where the fingers' centre is *after* panning.
+- Modifiers match **exactly**, and a drag's modifiers are the ones held when the button went **down**. A typed character (`"+"`) arrives as the unmodified key plus Shift, so `KeyInput::reacts` also tries `modified_key` and then ignores Shift.
+- Continuous inputs (`Drag`, `TouchDrag`, `Pinch`) `set_view` directly. Discrete ones (`Wheel`, `Key`, `Click`, `DoubleClick`) `animate_to` from `map.target_view()`, so repeated ticks accumulate; ticks with the same source (`Kind::same_source`) during its animation are one gesture (one `on_start`, one `on_end` when it settles).
+- **Capture is narrower than before**: a press is captured only if some binding could use that button, the wheel only if a binding matches the held modifiers, cursor moves only during a drag. Unbound input reaches the widgets around the map — that is how Ctrl+wheel-only zoom lets a plain wheel scroll the page.
+- Key bindings need focus: a press on the map focuses it, a press elsewhere unfocuses it. The widget registers as `Focusable` (via `operate`) **only when a key is bound**, so Tab cycling does not stop on an ordinary map.
+- `ViewLimits` (on the widget) clamps interaction only, never `MapState::set_view`. It restates galileo's private `adjust_target_view`. `Zoom` clamps the *factor* before zooming around the anchor; clamping the resulting resolution would leave the position moved toward the anchor, and a zoom held at the limit would pan.
+- galileo's `MapView::zoom` is `pub(crate)`; `controls::zoom` restates it through the public `with_resolution` + `translate`, and zooms around the centre where galileo would lose the position (anchor above the horizon).
+- A click is a release within `CLICK_DURATION` (500 ms) whose press never travelled more than `DRAG_DISTANCE` — a running maximum in `MouseDrag::travelled`, tracked even for a button no drag is bound to, so a press that wandered off and came back is not a click. Only clicks count toward a double click, and both halves of a double click are also `Click`s.
+- A click or double click that a feature claims (a feature's `Clicked` or `on_double_click` answered) is not half of a map double click. The first click of a map double click still reports `on_click`, as in iced.
+
 ### Where state lives, and why
 
 `MapState` is `Arc<Handle>` because `iced_wgpu::Primitive` requires `Debug + Send + Sync + 'static` while the widget built in `view` and the primitive used on the render path must see the same map.
 
-The handlers passed to `MapState::with_handlers` are stored there directly, as `Arc<dyn UserEventHandler>` (galileo's `UserEventHandler` is `MaybeSend + MaybeSync`; it was neither, which is why the constructor used to take a *factory*). The `EventProcessor` wrapping them still lives in the iced widget tree state (`Widget::tag` / `Widget::state`, the private `Controls` struct): it tracks input state — which buttons are down, whether a drag is in flight — and that belongs to the widget receiving the events, so each widget displaying the map builds its own chain over the shared handlers. `state::Shared` exists only because `add_handler` takes ownership and `Arc<dyn UserEventHandler>` does not implement the trait itself.
+Input state — which buttons and fingers are down, whether a drag is in flight, focus — lives in the iced widget tree state (`Widget::tag` / `Widget::state`, the private `WidgetState` struct holding the `Recognizer`), because it belongs to the widget receiving the events. The *bindings* live on `MapWidget` and are rebuilt every `view()`. galileo's `UserEventHandler`s are gone from the crate (`MapState::with_handlers` was removed with the switch to bindings, see "Controls" above).
 
 ### Redraws
 
@@ -168,9 +192,9 @@ The subscription is part of the public contract: without it the map stays blank.
 
 `prepare` consumes the flag with `swap(false)` and only re-renders when it was set; `Widget::update` calls `shell.request_redraw()` when the flag is set after handling an event or on `RedrawRequested`.
 
-**The flag alone is not enough for animations.** `Map::set_view` (pan, rotate) notifies the messenger, but `Map::animate_to` — what `MapController` answers a wheel zoom with — does not. It only stores an animation that `Map::animate()` interpolates later, from inside `prepare`, which then consumes the flag to render that same frame. So `Widget::update` also asks `is_animating()` (current view vs `Map::target_view()`, since galileo exposes no flag) and keeps requesting frames while an animation is in flight. Removing that check makes wheel zoom appear dead until some unrelated event wakes iced.
+**The flag alone is not enough for animations.** `Map::set_view` (pan, rotate) notifies the messenger, but `Map::animate_to` — what discrete inputs (wheel, key, double click) animate with — does not. It only stores an animation that `Map::animate()` interpolates later, from inside `prepare`, which then consumes the flag to render that same frame. So `Widget::update` also asks `is_animating()` (current view vs `Map::target_view()`, since galileo exposes no flag) and keeps requesting frames while an animation is in flight. Removing that check makes wheel zoom appear dead until some unrelated event wakes iced.
 
-The same gap affects `on_view_change`: an animation moves the map in the render path, so the before/after comparison in `update` never sees it. `Controls::animating` holds the last reported view while an interaction-driven animation runs, and `publish_animation_step` reports the steps on each `RedrawRequested`. It is gated on an interaction having started the animation so that `MapState::set_view` still does not publish — that is a documented part of `on_view_change`, and apps that call `set_view` from their view-change handler would otherwise loop.
+The same gap affects `on_view_change`: an animation moves the map in the render path, so the before/after comparison in `update` never sees it. `WidgetState::animation` holds the last reported view (and the `Source` of the input that started it) while an interaction-driven animation runs, and `publish_animation_step` reports the steps — to `on_view_change` and to the bindings' `on_change` / `on_end` — on each `RedrawRequested`. It is gated on an interaction having started the animation so that `MapState::set_view` still does not publish — that is a documented part of `on_view_change`, and apps that call `set_view` from their view-change handler would otherwise loop.
 
 Idle CPU should be 0% — if a change makes the app repaint continuously, that's a regression.
 

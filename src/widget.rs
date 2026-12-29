@@ -1,14 +1,13 @@
 //! The [`MapWidget`] itself
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use galileo::control::{EventProcessor, MouseButton, RawUserEvent, TouchEvent};
-use galileo::galileo_types::cartesian::{Point2, Size as MapSize};
+use galileo::galileo_types::cartesian::Size as MapSize;
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::galileo_types::geo::{GeoPoint, NewGeoPoint};
 use galileo::{LayerCollection, MapView};
 use iced_core::widget::tree::{self, Tree};
-use iced_core::widget::{Meta, Operation};
+use iced_core::widget::{Id, Meta, Operation};
 use iced_core::{
     Event, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget, alignment, layout, mouse,
     overlay, renderer, touch,
@@ -16,6 +15,10 @@ use iced_core::{
 
 use galileo::layer::feature_layer::FeatureId;
 
+use crate::controls::{
+    self, Binding, CLICK_DURATION, Context, DRAG_DISTANCE, Phase, Recognized, Recognizer,
+    ViewLimits, matching,
+};
 use crate::feature::HitContext;
 use crate::interaction::{
     DOUBLE_CLICK_DISTANCE, DOUBLE_CLICK_WINDOW, EventContext, FeatureDispatch, Features, Kind,
@@ -23,21 +26,10 @@ use crate::interaction::{
 use crate::pipeline::MapPrimitive;
 use crate::state::{LayerKey, MapState, Projector, view_changed};
 
-/// How many galileo "scroll lines" a pixel of trackpad scrolling is worth
-///
-/// iced reports trackpad scrolling in pixels and mouse wheels in lines,
-/// galileo's `MapController` zooms per line
-const PIXELS_PER_SCROLL_LINE: f32 = 50.0;
-
-/// Scrolls smaller than this are ignored as noise.
-const SCROLL_EPSILON: f64 = 1e-4;
-
-/// How long a button may be held and still count as a click.
-const CLICK_DURATION: Duration = Duration::from_millis(500);
-
 /// How far the pointer may travel between press and release and still count
-/// as a click, in logical pixels
-const CLICK_DISTANCE: f32 = 3.0;
+/// as a click, in logical pixels. The drag threshold, so that every gesture is
+/// exactly one of a click or a drag.
+const CLICK_DISTANCE: f32 = DRAG_DISTANCE;
 
 /// Creates a map widget for the given state.
 pub fn map<Message, W>(state: &MapState) -> MapWidget<Message, W> {
@@ -84,6 +76,9 @@ pub struct MapWidget<Message, W> {
     on_cursor_move: Option<Box<dyn Fn(Option<GeoPoint2d>) -> Message>>,
     on_click: Option<Box<dyn Fn(Click) -> Message>>,
     grab_cursor: bool,
+    controls: Vec<Binding<Message>>,
+    limits: ViewLimits,
+    id: Option<Id>,
     // Children
     pins: Vec<Pin>,
     children: Vec<W>,
@@ -158,6 +153,11 @@ impl<Message, W> MapWidget<Message, W> {
             on_cursor_move: None,
             on_click: None,
             grab_cursor: true,
+            // Static until the application binds something: a map that
+            // moves is opted into with `default_controls` or `controls`.
+            controls: Vec::new(),
+            limits: ViewLimits::default(),
+            id: None,
             pins: Vec::new(),
             children: Vec::new(),
             features: Vec::new(),
@@ -207,6 +207,56 @@ impl<Message, W> MapWidget<Message, W> {
     /// Produces a message whenever user interaction moves the map. Only fired for interaction, not for [`MapState::set_view`]
     pub fn on_view_change(mut self, on_view_change: impl Fn(MapView) -> Message + 'static) -> Self {
         self.on_view_change = Some(Box::new(on_view_change));
+        self
+    }
+
+    /// Adds every action's defaults.
+    ///
+    /// A new widget is static, usually this is the first method you should call creating the widget.
+    pub fn default_controls(mut self) -> Self {
+        self.controls.extend(controls::default_controls());
+        self
+    }
+
+    /// Replaces every binding. An empty set makes a map the user cannot move
+    ///
+    /// ```no_run
+    /// # use galileo_iced::input::{Input, drag, wheel_with};
+    /// # use galileo_iced::{MapState, MapWidget, Pan, Zoom};
+    /// # use iced::keyboard::Modifiers;
+    /// # use iced::{Element, Widget, mouse};
+    /// # #[derive(Debug, Clone)]
+    /// # enum Message { Settled(galileo::MapView) }
+    /// # fn view(state: &MapState) -> impl Widget<Message> + '_ {
+    /// // Pan with the middle button, zoom only with Ctrl held so a plain
+    /// // wheel scrolls the page around the map.
+    /// MapWidget::<_, Element<'_, Message>>::new(state).controls([
+    ///     Pan::with(drag(mouse::Button::Middle)).on_end(|v| Message::Settled(v.clone())),
+    ///     Zoom::with(wheel_with(Modifiers::CTRL).scale(Zoom::PER_WHEEL_LINE))
+    ///         .on_end(|v| Message::Settled(v.clone())),
+    /// ])
+    /// # }
+    /// ```
+    pub fn controls(mut self, controls: impl IntoIterator<Item = Binding<Message>>) -> Self {
+        self.controls = controls.into_iter().collect();
+        self
+    }
+
+    /// Adds one binding. Binding is an action on the map connected to a specific input like `Pan::with(drag(mouse::Button::Middle))`.
+    pub fn bind(mut self, binding: Binding<Message>) -> Self {
+        self.controls.push(binding);
+        self
+    }
+
+    /// Limits the views user interaction can reach: zoom, tilt and rotation.
+    pub fn view_limits(mut self, limits: ViewLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets the [`Id`] of the widget
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
@@ -278,6 +328,14 @@ impl<Message, W> MapWidget<Message, W> {
         self
     }
 
+    fn binds_keys(&self) -> bool {
+        self.controls.iter().any(|binding| binding.binds_keys())
+    }
+
+    fn binds_drag(&self) -> bool {
+        self.controls.iter().any(|binding| binding.binds_drag())
+    }
+
     /// The attached layer with this key, if it is still attached.
     fn feature_layer(&self, key: LayerKey) -> Option<&dyn FeatureDispatch<Message>> {
         self.features
@@ -302,16 +360,16 @@ impl<Message, W> MapWidget<Message, W> {
     fn set_hover(
         &self,
         layers: &mut LayerCollection,
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         hit: Option<Target>,
         ctx: &EventContext<'_>,
         shell: &mut Shell<'_, Message>,
     ) {
-        if controls.hover == hit {
+        if ws.hover == hit {
             return;
         }
 
-        let left = std::mem::replace(&mut controls.hover, hit);
+        let left = std::mem::replace(&mut ws.hover, hit);
 
         if let Some(message) = left.and_then(|left| self.emit(layers, Kind::Exit, left, ctx)) {
             shell.publish(message);
@@ -325,14 +383,14 @@ impl<Message, W> MapWidget<Message, W> {
     /// Hit-tests the attached layers and runs their handlers for `event`.
     fn dispatch_features(
         &self,
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
     ) -> (Option<Target>, bool) {
         if self.features.is_empty() {
-            controls.hover = None;
+            ws.hover = None;
             return (None, false);
         }
 
@@ -350,7 +408,7 @@ impl<Message, W> MapWidget<Message, W> {
                 | Event::Touch(touch::Event::FingerMoved { .. })
         );
 
-        if moving && controls.events.is_dragging() {
+        if moving && ws.recognizer.is_dragging() {
             return (None, false);
         }
 
@@ -393,11 +451,11 @@ impl<Message, W> MapWidget<Message, W> {
             let claimed = match event {
                 Event::Mouse(mouse::Event::CursorMoved { .. })
                 | Event::Touch(touch::Event::FingerMoved { .. }) => {
-                    self.set_hover(layers, controls, hit, &ctx, shell);
+                    self.set_hover(layers, ws, hit, &ctx, shell);
                     false
                 }
                 Event::Mouse(mouse::Event::CursorLeft) => {
-                    self.set_hover(layers, controls, None, &ctx, shell);
+                    self.set_hover(layers, ws, None, &ctx, shell);
                     false
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => {
@@ -411,7 +469,7 @@ impl<Message, W> MapWidget<Message, W> {
                 Event::Touch(touch::Event::FingerPressed { .. }) => {
                     // There is no hover without contact, so a held finger is
                     // the closest thing touch has to one.
-                    self.set_hover(layers, controls, hit, &ctx, shell);
+                    self.set_hover(layers, ws, hit, &ctx, shell);
 
                     if let Some(message) =
                         hit.and_then(|hit| self.emit(layers, Kind::Press, hit, &ctx))
@@ -434,7 +492,7 @@ impl<Message, W> MapWidget<Message, W> {
                         // The press has to have landed on the same feature,
                         // and the gesture has to have been a click rather
                         // than a drag that happened to end where it started.
-                        let Some(press) = controls
+                        let Some(press) = ws
                             .press
                             .as_ref()
                             .filter(|press| press.feature == Some(hit) && press.is_click())
@@ -449,10 +507,10 @@ impl<Message, W> MapWidget<Message, W> {
 
                         // The second half of a double click: only the double
                         // click is reported, and the first click never is.
-                        if controls.pending_click.is_some_and(|pending| {
+                        if ws.pending_click.is_some_and(|pending| {
                             pending.completed_by(hit, button, pressed_at, now)
                         }) {
-                            controls.pending_click = None;
+                            ws.pending_click = None;
 
                             if let Some(message) = self.emit(layers, Kind::DoubleClick, hit, &ctx) {
                                 shell.publish(message);
@@ -465,7 +523,7 @@ impl<Message, W> MapWidget<Message, W> {
 
                         // A held click this one does not complete can no
                         // longer become a double click.
-                        self.flush_click(layers, controls, &view, shell);
+                        self.flush_click(layers, ws, &view, shell);
 
                         let waits = self
                             .feature_layer(hit.0)
@@ -483,7 +541,7 @@ impl<Message, W> MapWidget<Message, W> {
                             // Wakes `update` with `RedrawRequested` once the
                             // window has closed, to report the click then.
                             shell.request_redraw_at(pending.deadline());
-                            controls.pending_click = Some(pending);
+                            ws.pending_click = Some(pending);
 
                             // Whether `on_event` would answer the click is not
                             // known until the window closes; claim it now so
@@ -505,11 +563,11 @@ impl<Message, W> MapWidget<Message, W> {
                     // drag — ends a click sequence: a held click is reported
                     // now rather than waiting out the window.
                     if !clicked_feature {
-                        self.flush_click(layers, controls, &view, shell);
+                        self.flush_click(layers, ws, &view, shell);
                     }
 
                     if matches!(event, Event::Touch(_)) {
-                        self.set_hover(layers, controls, None, &ctx, shell);
+                        self.set_hover(layers, ws, None, &ctx, shell);
                     }
 
                     claimed
@@ -524,11 +582,11 @@ impl<Message, W> MapWidget<Message, W> {
     fn flush_click(
         &self,
         layers: &mut LayerCollection,
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         view: &MapView,
         shell: &mut Shell<'_, Message>,
     ) {
-        let Some(pending) = controls.pending_click.take() else {
+        let Some(pending) = ws.pending_click.take() else {
             return;
         };
 
@@ -542,11 +600,11 @@ impl<Message, W> MapWidget<Message, W> {
 
     fn flush_due_click(
         &self,
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         bounds: Rectangle,
         shell: &mut Shell<'_, Message>,
     ) {
-        let Some(pending) = controls.pending_click else {
+        let Some(pending) = ws.pending_click else {
             return;
         };
 
@@ -561,12 +619,12 @@ impl<Message, W> MapWidget<Message, W> {
                 .view()
                 .with_size(MapSize::new(bounds.width as f64, bounds.height as f64));
 
-            self.flush_click(map.layers_mut(), controls, &view, shell);
+            self.flush_click(map.layers_mut(), ws, &view, shell);
         });
     }
 
     fn track_press(
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -577,7 +635,7 @@ impl<Message, W> MapWidget<Message, W> {
                 // Only a press that lands on the map counts, which rules out
                 // presses taken by a pinned widget: `Cursor::levitate` makes
                 // `position_in` return `None`.
-                controls.press = cursor.position_in(bounds).map(|cursor| Press {
+                ws.press = cursor.position_in(bounds).map(|cursor| Press {
                     button: *button,
                     at: Instant::now(),
                     cursor,
@@ -586,7 +644,7 @@ impl<Message, W> MapWidget<Message, W> {
                 });
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if let Some(press) = &mut controls.press {
+                if let Some(press) = &mut ws.press {
                     let moved = Point::new(position.x - bounds.x, position.y - bounds.y);
 
                     press.travelled = press.travelled.max(press.cursor.distance(moved));
@@ -599,7 +657,7 @@ impl<Message, W> MapWidget<Message, W> {
     /// Publishes the widget's own click, unless a feature already claimed it.
     fn publish_click(
         &self,
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         event: &Event,
         claimed: bool,
         shell: &mut Shell<'_, Message>,
@@ -608,7 +666,7 @@ impl<Message, W> MapWidget<Message, W> {
             return;
         };
 
-        let Some(press) = controls.press.take_if(|press| press.button == *button) else {
+        let Some(press) = ws.press.take_if(|press| press.button == *button) else {
             return;
         };
 
@@ -631,7 +689,7 @@ impl<Message, W> MapWidget<Message, W> {
 
     fn publish_cursor(
         &self,
-        controls: &mut Controls,
+        ws: &mut WidgetState,
         event: &Event,
         bounds: Rectangle,
         is_over: bool,
@@ -645,7 +703,7 @@ impl<Message, W> MapWidget<Message, W> {
             Event::Mouse(mouse::Event::CursorMoved { position }) if is_over => {
                 let local = Point::new(position.x - bounds.x, position.y - bounds.y);
 
-                controls.cursor_inside = true;
+                ws.cursor_inside = true;
                 shell.publish(on_cursor_move(self.state.unproject(local)));
 
                 return;
@@ -654,41 +712,144 @@ impl<Message, W> MapWidget<Message, W> {
             _ => false,
         };
 
-        if left && controls.cursor_inside {
-            controls.cursor_inside = false;
+        if left && ws.cursor_inside {
+            ws.cursor_inside = false;
             shell.publish(on_cursor_move(None));
         }
     }
 
-    fn publish_animation_step(&self, controls: &mut Controls, shell: &mut Shell<'_, Message>) {
-        let Some(reported) = controls.animating.as_ref() else {
-            return;
-        };
-
-        let Some(on_view_change) = &self.on_view_change else {
+    fn publish_animation_step(&self, ws: &mut WidgetState, shell: &mut Shell<'_, Message>) {
+        let Some(animation) = ws.animation.as_mut() else {
             return;
         };
 
         let current = self.state.view();
 
-        if view_changed(reported, &current) {
-            shell.publish(on_view_change(current.clone()));
-            controls.animating = Some(current);
+        if view_changed(&animation.reported, &current) {
+            if let Some(on_view_change) = &self.on_view_change {
+                shell.publish(on_view_change(current.clone()));
+            }
+
+            self.publish(&animation.source, Phase::Change, &current, shell);
+            animation.reported = current;
         }
 
         // The final step lands exactly on the target, so this runs one frame
         // after the last move: the view published above is the settled one.
         if !self.state.is_aniamting() {
-            controls.animating = None;
+            self.end_animation(ws, shell);
+        }
+    }
+
+    /// Ends the animated gesture in flight, if any.
+    fn end_animation(&self, ws: &mut WidgetState, shell: &mut Shell<'_, Message>) {
+        if let Some(animation) = ws.animation.take() {
+            let view = self.state.view();
+
+            self.publish(&animation.source, Phase::End, &view, shell);
+        }
+    }
+
+    /// Publishes the messages of every binding `source` triggers.
+    fn publish(
+        &self,
+        source: &Recognized,
+        phase: Phase,
+        view: &MapView,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        for binding in matching(&self.controls, source) {
+            if let Some(message) = binding.message(phase, view) {
+                shell.publish(message);
+            }
+        }
+    }
+
+    /// Moves the map for one recognised gesture.
+    fn run_gesture(
+        &self,
+        ws: &mut WidgetState,
+        gesture: Recognized,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if gesture.kind.is_discrete() {
+            self.run_step(ws, gesture, shell);
+            return;
+        }
+
+        if gesture.phase != Phase::Change {
+            self.publish(&gesture, gesture.phase, &self.state.view(), shell);
+            return;
+        }
+
+        let bindings = matching(&self.controls, &gesture);
+
+        let view = self.state.with_map_mut_silent(|map| {
+            let next = controls::apply(map.view(), &bindings, &gesture, &self.limits);
+
+            // `set_view` notifies the messenger, so the redraw flag is set
+            // and `update` asks for a frame.
+            map.set_view(next.clone());
+            next
+        });
+
+        for binding in bindings {
+            if let Some(message) = binding.message(Phase::Change, &view) {
+                shell.publish(message);
+            }
+        }
+    }
+
+    fn run_step(&self, ws: &mut WidgetState, step: Recognized, shell: &mut Shell<'_, Message>) {
+        let bindings = matching(&self.controls, &step);
+
+        let continuing = ws
+            .animation
+            .as_ref()
+            .is_some_and(|animation| animation.source.kind.same_source(&step.kind));
+
+        if !continuing {
+            self.end_animation(ws, shell);
+
+            let view = self.state.view();
+
+            for binding in &bindings {
+                if let Some(message) = binding.message(Phase::Start, &view) {
+                    shell.publish(message);
+                }
+            }
+
+            ws.animation = Some(Animation {
+                source: step.clone(),
+                reported: view,
+            });
+        }
+
+        self.state.with_map_mut_silent(|map| {
+            let target = controls::apply(map.target_view(), &bindings, &step, &self.limits);
+
+            if view_changed(&target, map.target_view()) {
+                map.animate_to(target, step.kind.duration());
+            }
+        });
+
+        // Held against a limit, nothing moves: the gesture is over.
+        if !self.state.is_aniamting() {
+            self.end_animation(ws, shell);
         }
     }
 }
 
-struct Controls {
-    events: EventProcessor,
+struct Animation {
+    source: Recognized,
+    reported: MapView,
+}
+
+struct WidgetState {
+    recognizer: Recognizer,
     cursor_inside: bool,
     press: Option<Press>,
-    animating: Option<MapView>,
+    animation: Option<Animation>,
     /// The feature the pointer is over.
     hover: Option<Target>,
     pending_click: Option<PendingClick>,
@@ -732,15 +893,15 @@ where
     W: Widget<Message, Theme, Renderer>,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Controls>()
+        tree::Tag::of::<WidgetState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Controls {
-            events: self.state.event_processor(),
+        tree::State::new(WidgetState {
+            recognizer: Recognizer::default(),
             cursor_inside: false,
             press: None,
-            animating: None,
+            animation: None,
             hover: None,
             pending_click: None,
         })
@@ -801,7 +962,13 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.container(None, layout.bounds(), viewport);
+        if self.binds_keys() {
+            let ws = tree.state.downcast_mut::<WidgetState>();
+
+            operation.focusable(self.id.as_ref(), layout.bounds(), &mut ws.recognizer);
+        }
+
+        operation.container(self.id.as_ref(), layout.bounds(), viewport);
         operation.traverse(&mut |operation| {
             self.children
                 .iter_mut()
@@ -862,11 +1029,11 @@ where
             }
         }
 
-        let controls = state.downcast_mut::<Controls>();
+        let ws = state.downcast_mut::<WidgetState>();
 
         if let Event::Window(iced_core::window::Event::RedrawRequested(_)) = event {
-            self.publish_animation_step(controls, shell);
-            self.flush_due_click(controls, bounds, shell);
+            self.publish_animation_step(ws, shell);
+            self.flush_due_click(ws, bounds, shell);
 
             if self.state.needs_redraw() || self.state.is_aniamting() {
                 shell.request_redraw();
@@ -875,46 +1042,55 @@ where
             return;
         }
 
-        let is_dragging = controls.events.is_dragging();
         let is_over = cursor.is_over(bounds);
 
-        let (hit, claimed) = self.dispatch_features(controls, event, bounds, cursor, shell);
+        let (hit, claimed) = self.dispatch_features(ws, event, bounds, cursor, shell);
 
         // After the feature dispatch, which reads the press recorded by an
         // earlier event to decide whether a release ends a click, and before
         // the release consumes it in `publish_click`.
-        Self::track_press(controls, event, bounds, cursor, hit);
+        Self::track_press(ws, event, bounds, cursor, hit);
 
-        if let Some(raw_event) = translate(event, bounds, is_over, is_dragging) {
+        let outcome = ws.recognizer.handle(
+            event,
+            &Context {
+                bounds,
+                local: cursor.position_in(bounds),
+                claimed,
+            },
+            &self.controls,
+        );
+
+        if outcome.capture {
+            shell.capture_event();
+        }
+
+        if !outcome.gestures.is_empty() {
             let before = self.on_view_change.as_ref().map(|_| self.state.view());
 
-            self.state
-                .with_map_mut_silent(|map| controls.events.handle(raw_event, map));
+            for gesture in outcome.gestures {
+                self.run_gesture(ws, gesture, shell);
+            }
 
             if self.state.needs_redraw() || self.state.is_aniamting() {
                 shell.request_redraw();
             }
 
-            if is_over || is_dragging {
-                shell.capture_event();
-            }
-
             if let (Some(on_view_change), Some(before)) = (&self.on_view_change, before) {
                 let after = self.state.view();
 
-                let reported = if view_changed(&before, &after) {
+                if view_changed(&before, &after) {
                     shell.publish(on_view_change(after.clone()));
-                    after
-                } else {
-                    before
-                };
 
-                controls.animating = self.state.is_aniamting().then_some(reported);
+                    if let Some(animation) = &mut ws.animation {
+                        animation.reported = after;
+                    }
+                }
             }
         }
 
-        self.publish_click(controls, event, claimed, shell);
-        self.publish_cursor(controls, event, bounds, is_over, shell);
+        self.publish_click(ws, event, claimed, shell);
+        self.publish_cursor(ws, event, bounds, is_over, shell);
     }
 
     fn mouse_interaction(
@@ -942,10 +1118,10 @@ where
             return interaction;
         }
 
-        let controls = tree.state.downcast_ref::<Controls>();
+        let ws = tree.state.downcast_ref::<WidgetState>();
 
         // A pan in progress keeps its cursor, even over a feature.
-        if controls.events.is_dragging() {
+        if ws.recognizer.is_dragging() {
             return if self.grab_cursor {
                 mouse::Interaction::Grabbing
             } else {
@@ -955,7 +1131,7 @@ where
 
         // `update` has just hit-tested this pointer position; scanning every
         // feature again here would double the cost of each mouse move.
-        if let Some(interaction) = controls
+        if let Some(interaction) = ws
             .hover
             .filter(|_| cursor.is_over(bounds))
             .and_then(|(key, _)| self.feature_layer(key))
@@ -964,7 +1140,8 @@ where
             return interaction;
         }
 
-        if !self.grab_cursor {
+        // Nothing to grab when no button drags the map.
+        if !self.grab_cursor || !self.binds_drag() {
             return mouse::Interaction::None;
         }
 
@@ -1056,76 +1233,5 @@ fn positional(event: &Event) -> bool {
             touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }
         ),
         _ => false,
-    }
-}
-
-/// Converts an iced event into galileo's raw event, in widget-local logical
-/// pixels.
-fn translate(
-    event: &Event,
-    bounds: Rectangle,
-    is_over: bool,
-    is_dragging: bool,
-) -> Option<RawUserEvent> {
-    let local = |position: Point| {
-        Point2::new(
-            (position.x - bounds.x) as f64,
-            (position.y - bounds.y) as f64,
-        )
-    };
-
-    match event {
-        Event::Mouse(mouse::Event::ButtonPressed(button)) if is_over => {
-            Some(RawUserEvent::ButtonPressed(mouse_button(*button)))
-        }
-        Event::Mouse(mouse::Event::ButtonReleased(button)) if is_over || is_dragging => {
-            Some(RawUserEvent::ButtonReleased(mouse_button(*button)))
-        }
-        Event::Mouse(mouse::Event::CursorMoved { position }) if is_over || is_dragging => {
-            Some(RawUserEvent::PointerMoved(local(*position)))
-        }
-        Event::Mouse(mouse::Event::WheelScrolled { delta }) if is_over => {
-            let lines = match delta {
-                mouse::ScrollDelta::Lines { y, .. } => *y as f64,
-                mouse::ScrollDelta::Pixels { y, .. } => (*y / PIXELS_PER_SCROLL_LINE) as f64,
-            };
-
-            (lines.abs() >= SCROLL_EPSILON).then_some(RawUserEvent::Scroll(lines))
-        }
-        Event::Touch(touch_event) => {
-            let (id, position) = match touch_event {
-                touch::Event::FingerPressed { id, position }
-                | touch::Event::FingerMoved { id, position }
-                | touch::Event::FingerLifted { id, position }
-                | touch::Event::FingerLost { id, position } => (*id, *position),
-            };
-
-            if !is_over && !is_dragging {
-                return None;
-            }
-
-            let event = TouchEvent {
-                touch_id: id.0,
-                position: local(position),
-            };
-
-            Some(match touch_event {
-                touch::Event::FingerPressed { .. } => RawUserEvent::TouchStart(event),
-                touch::Event::FingerMoved { .. } => RawUserEvent::TouchMove(event),
-                touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. } => {
-                    RawUserEvent::TouchEnd(event)
-                }
-            })
-        }
-        _ => None,
-    }
-}
-
-fn mouse_button(button: mouse::Button) -> MouseButton {
-    match button {
-        mouse::Button::Left => MouseButton::Left,
-        mouse::Button::Right => MouseButton::Right,
-        mouse::Button::Middle => MouseButton::Middle,
-        _ => MouseButton::Other,
     }
 }

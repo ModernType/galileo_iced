@@ -110,7 +110,7 @@ impl App {
     fn view(&self) -> impl Widget<Message> {
         let started = Instant::now();
 
-        let mut map = MapWidget::new(&self.map);
+        let mut map = MapWidget::new(&self.map).default_controls();
         let mut shown = 0;
 
         let projector = self.cull.then(|| self.map.projector()).flatten();
