@@ -95,22 +95,6 @@ fn view(state: &MapState) -> Element<'_, Message> {
 `MapState::project` exposes the same geographic-to-screen conversion for
 cases that need the coordinates directly.
 
-## Clicks
-
-`MapWidget::on_click` reports a button pressed and released on the map
-without dragging it.
-
-```
-fn view(state: &MapState) -> Element<'_, Message> {
-  MapWidget::new(state)
-    .on_click(|click| match click.button {
-        mouse::Button::Right => Message::Menu(click),
-        _ => Message::Inspect(click),
-    })
-    .into()
-}
-```
-
 ## Showing where the pointer is
 
 `MapWidget::on_cursor_move` reports the position under the pointer, as a
