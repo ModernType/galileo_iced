@@ -13,18 +13,18 @@ use iced_core::{
     layout, mouse, overlay, renderer, touch,
 };
 
-use galileo::layer::feature_layer::FeatureId;
-
+use crate::controls::input::MouseInput;
 use crate::controls::{
     self, Binding, CLICK_DURATION, Context, DRAG_DISTANCE, MapAction, Phase, Recognized,
     Recognizer, Selection, ViewLimits, matching,
 };
 use crate::feature::HitContext;
 use crate::interaction::{
-    DOUBLE_CLICK_DISTANCE, DOUBLE_CLICK_WINDOW, EventContext, FeatureDispatch, Features, Kind,
+    DOUBLE_CLICK_DISTANCE, DOUBLE_CLICK_WINDOW, EventContext, FeatureDispatch, Features, Grab,
+    Kind, Pointer, Target,
 };
 use crate::pipeline::MapPrimitive;
-use crate::state::{LayerKey, MapState, Projector, view_changed};
+use crate::state::{LayerKey, MapState, Projector, unproject, view_changed};
 
 /// How far the pointer may travel between press and release and still count
 /// as a click, in logical pixels. The drag threshold, so that every gesture is
@@ -87,9 +87,6 @@ pub struct MapWidget<Message, W> {
 
 const SELECTION_FILL: Color = Color::from_rgba(0.2, 0.5, 1.0, 0.15);
 const SELECTION_BORDER: Color = Color::from_rgba(0.2, 0.5, 1.0, 0.9);
-
-/// A feature of one attached layer.
-type Target = (LayerKey, FeatureId);
 
 /// A click on the map: a button pressed and released without the pointer
 /// going anywhere much in between
@@ -411,7 +408,8 @@ impl<Message, W> MapWidget<Message, W> {
                 | Event::Touch(touch::Event::FingerMoved { .. })
         );
 
-        if moving && ws.recognizer.is_dragging() {
+        // Nor does dragging a feature, which keeps its hover throughout.
+        if moving && (ws.recognizer.is_dragging() || ws.grab.is_some_and(|grab| grab.active)) {
             return (None, false);
         }
 
@@ -461,15 +459,35 @@ impl<Message, W> MapWidget<Message, W> {
                     self.set_hover(layers, ws, None, &ctx, shell);
                     false
                 }
-                Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+                Event::Mouse(mouse::Event::ButtonPressed(button)) => {
                     if let Some(message) =
                         hit.and_then(|hit| self.emit(layers, Kind::Press, hit, &ctx))
                     {
                         shell.publish(message);
                     }
+
+                    let input = MouseInput {
+                        button: *button,
+                        modifiers: ws.recognizer.modifiers(),
+                    };
+
+                    // One grab at a time: another button pressed while a
+                    // feature is held is ignored, by the map too.
+                    if let Some(hit) = hit.filter(|_| ws.grab.is_none())
+                        && self
+                            .feature_layer(hit.0)
+                            .is_some_and(|layer| layer.drags(input))
+                    {
+                        ws.grab = Some(Grab::new(
+                            hit,
+                            Pointer::Mouse(*button),
+                            ctx.cursor,
+                            unproject(&view, ctx.cursor),
+                        ));
+                    }
                     false
                 }
-                Event::Touch(touch::Event::FingerPressed { .. }) => {
+                Event::Touch(touch::Event::FingerPressed { id, .. }) => {
                     // There is no hover without contact, so a held finger is
                     // the closest thing touch has to one.
                     self.set_hover(layers, ws, hit, &ctx, shell);
@@ -478,6 +496,22 @@ impl<Message, W> MapWidget<Message, W> {
                         hit.and_then(|hit| self.emit(layers, Kind::Press, hit, &ctx))
                     {
                         shell.publish(message);
+                    }
+
+                    // Only a first finger grabs: one added to a pan or a pinch
+                    // belongs to that gesture.
+                    if let Some(hit) =
+                        hit.filter(|_| ws.grab.is_none() && !ws.recognizer.touching())
+                        && self
+                            .feature_layer(hit.0)
+                            .is_some_and(|layer| layer.drags_touch())
+                    {
+                        ws.grab = Some(Grab::new(
+                            hit,
+                            Pointer::Finger(*id),
+                            ctx.cursor,
+                            unproject(&view, ctx.cursor),
+                        ));
                     }
                     false
                 }
@@ -580,6 +614,67 @@ impl<Message, W> MapWidget<Message, W> {
 
             (hit, claimed)
         })
+    }
+
+    fn track_grab(
+        &self,
+        ws: &mut WidgetState,
+        event: &Event,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(grab) = &mut ws.grab else {
+            return;
+        };
+
+        if let Some(to) = grab.moved_to(event, bounds) {
+            let kinds = grab.moved(to);
+
+            // The move is the feature's, not the pan or the hover of
+            // anything behind the map.
+            if grab.active {
+                shell.capture_event();
+            }
+
+            let grab = *grab;
+            self.emit_grab(&grab, kinds, bounds, shell);
+        } else if grab.released_by(event) {
+            let grab = *grab;
+            ws.grab = None;
+
+            // Not active means it was a click, which the ordinary release
+            // path reports.
+            if let Some(kind) = grab.released() {
+                shell.capture_event();
+                self.emit_grab(&grab, &[kind], bounds, shell);
+            }
+        }
+    }
+
+    fn emit_grab(
+        &self,
+        grab: &Grab,
+        kinds: &[Kind],
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if kinds.is_empty() {
+            return;
+        }
+
+        self.state.with_map_mut_silent(|map| {
+            let view = map
+                .view()
+                .with_size(MapSize::new(bounds.width as f64, bounds.height as f64));
+            let ctx = EventContext::for_grab(grab, grab.last, &view);
+            let layers = map.layers_mut();
+
+            for &kind in kinds {
+                if let Some(message) = self.emit(layers, kind, grab.target, &ctx) {
+                    shell.publish(message);
+                }
+            }
+        });
     }
 
     fn flush_click(
@@ -902,6 +997,8 @@ struct WidgetState {
     /// The corners of a selection box being drawn: where the drag started,
     /// and where the pointer is.
     selecting: Option<(Point, Point)>,
+    /// The feature a press on a draggable layer is holding.
+    grab: Option<Grab>,
 }
 
 /// A feature click not yet reported, because its layer waits for double
@@ -954,6 +1051,7 @@ where
             hover: None,
             pending_click: None,
             selecting: None,
+            grab: None,
         })
     }
 
@@ -1094,6 +1192,8 @@ where
 
         let is_over = cursor.is_over(bounds);
 
+        self.track_grab(ws, event, bounds, shell);
+
         let (hit, claimed) = self.dispatch_features(ws, event, bounds, cursor, shell);
 
         // After the feature dispatch, which reads the press recorded by an
@@ -1107,6 +1207,7 @@ where
                 bounds,
                 local: cursor.position_in(bounds),
                 claimed,
+                grabbed: ws.grab.is_some(),
             },
             &self.controls,
         );
@@ -1172,6 +1273,10 @@ where
 
         if ws.selecting.is_some() {
             return mouse::Interaction::Crosshair;
+        }
+
+        if ws.grab.is_some_and(|grab| grab.active) {
+            return mouse::Interaction::Grabbing;
         }
 
         // A pan in progress keeps its cursor, even over a feature.

@@ -3,10 +3,15 @@ use std::cell::OnceCell;
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::layer::feature_layer::FeatureId;
 use galileo::{LayerCollection, MapView};
-use iced_core::{Point, mouse};
+use iced_core::{Event, Point, Rectangle, mouse, touch};
 
+use crate::controls::DRAG_DISTANCE;
+use crate::controls::input::MouseInput;
 use crate::feature::{HitContext, find_layer, find_visible_layer};
 use crate::state::{FeatureLayerKey, LayerKey, unproject};
+
+/// A feature of an attached layer, by the layer's key
+pub(crate) type Target = (LayerKey, FeatureId);
 
 /// A pointer event on a feature of one layer.
 ///
@@ -25,8 +30,7 @@ use crate::state::{FeatureLayerKey, LayerKey, unproject};
 /// # }
 /// ```
 pub enum FeatureEvent<'a, T> {
-    /// A button went down on the feature. The press still reaches the map, so
-    /// a drag that starts on a feature pans as usual.
+    /// A button went down on the feature.
     Pressed(FeatureHit<'a, T>),
     /// A button came up over the feature.
     Released(FeatureHit<'a, T>),
@@ -41,6 +45,27 @@ pub enum FeatureEvent<'a, T> {
     Entered(FeatureHit<'a, T>),
     /// The pointer left the feature, or a finger lifted off it
     Exited(FeatureId),
+    /// A press on a [`draggable`](Features::draggable) feature
+    DragStarted(FeatureDrag<'a, T>),
+    /// The pointer moved while dragging a feature.
+    Dragged(FeatureDrag<'a, T>),
+    /// The drag was released
+    DragEnded(FeatureDrag<'a, T>),
+}
+
+/// One step of a drag on a feature.
+///
+/// Positions are absolute — where the drag began and where the pointer is
+/// now — so the application decides what the move means: follow the
+/// pointer, snap, constrain, or refuse.
+pub struct FeatureDrag<'a, T> {
+    /// The feature, and where the pointer is now.
+    /// `button` is the dragging button, `None` on touch.
+    pub hit: FeatureHit<'a, T>,
+    /// Where the press went down in logical pixels
+    pub start: Point,
+    /// Where on the map the press went down.
+    pub start_position: Option<GeoPoint2d>,
 }
 
 /// The feature an event landed on, and where.
@@ -67,6 +92,9 @@ pub(crate) enum Kind {
     DoubleClick,
     Enter,
     Exit,
+    DragStart,
+    Drag,
+    DragEnd,
 }
 
 pub(crate) struct EventContext<'a> {
@@ -75,6 +103,8 @@ pub(crate) struct EventContext<'a> {
     view: &'a MapView,
     /// Computed once a handler actually reads it, and at most once per event.
     position: OnceCell<Option<GeoPoint2d>>,
+    /// Where the drag began, for the drag kinds.
+    drag: Option<(Point, Option<GeoPoint2d>)>,
 }
 
 impl<'a> EventContext<'a> {
@@ -84,6 +114,15 @@ impl<'a> EventContext<'a> {
             cursor,
             view,
             position: OnceCell::new(),
+            drag: None,
+        }
+    }
+
+    /// The context of one step of `grab`, with the pointer at `cursor`.
+    pub fn for_grab(grab: &Grab, cursor: Point, view: &'a MapView) -> Self {
+        Self {
+            drag: Some((grab.start, grab.start_position)),
+            ..Self::new(grab.pointer.button(), cursor, view)
         }
     }
 
@@ -131,6 +170,7 @@ pub struct Features<T, Message> {
     on_event: Option<Handler<T, Message>>,
     on_double_click: Option<HitHandler<T, Message>>,
     interaction: Option<mouse::Interaction>,
+    drag: Option<MouseInput>,
 }
 
 impl<T, Message> Features<T, Message> {
@@ -141,6 +181,7 @@ impl<T, Message> Features<T, Message> {
             on_event: None,
             on_double_click: None,
             interaction: None,
+            drag: None,
         }
     }
 
@@ -182,6 +223,40 @@ impl<T, Message> Features<T, Message> {
         self.interaction = Some(interaction);
         self
     }
+
+    /// Lets the layer's features be dragged with `input`, or with one finger.
+    ///
+    /// A press on a feature with exactly this button and these modifiers
+    /// belongs to the feature: the map does not pan, and does not count it
+    /// toward its own click or double click bindings.
+    ///
+    /// The crate doesn't move anything, the user must update the state themselves.
+    ///
+    /// ```no_run
+    /// # use galileo_iced::{FeatureEvent, FeatureLayerKey, Features};
+    /// # use galileo::galileo_types::geo::impls::GeoPoint2d;
+    /// # use galileo::layer::FeatureId;
+    /// # use iced::keyboard::Modifiers;
+    /// # use iced::mouse::Button;
+    /// # enum Message { Moved(FeatureId, GeoPoint2d, GeoPoint2d) }
+    /// # struct City;
+    /// # fn layer(cities: FeatureLayerKey<City>) -> Features<City, Message> {
+    /// Features::new(cities)
+    ///     .draggable((Modifiers::ALT, Button::Left))
+    ///     .on_event(|event| match event {
+    ///         FeatureEvent::Dragged(drag) => Some(Message::Moved(
+    ///             drag.hit.id,
+    ///             drag.start_position?,
+    ///             drag.hit.position?,
+    ///         )),
+    ///         _ => None,
+    ///     })
+    /// # }
+    /// ```
+    pub fn draggable(mut self, input: impl Into<MouseInput>) -> Self {
+        self.drag = Some(input.into());
+        self
+    }
 }
 
 /// `Features` with its payload type erased.
@@ -195,6 +270,10 @@ pub(crate) trait FeatureDispatch<Message> {
     fn interaction(&self) -> Option<mouse::Interaction>;
     /// Whether a click must be held back to see if a second one follows.
     fn waits_for_double_click(&self) -> bool;
+    /// Whether a press with `input` on a feature grabs it.
+    fn drags(&self, input: MouseInput) -> bool;
+    /// Whether a finger on a feature grabs it.
+    fn drags_touch(&self) -> bool;
     /// Runs the handler. `None` when there is no handler, it is not
     /// interested, or the feature no longer exists.
     fn emit(
@@ -215,7 +294,11 @@ where
     }
 
     fn hit(&self, layers: &mut LayerCollection, ctx: &mut HitContext<'_>) -> Option<FeatureId> {
-        if self.on_event.is_none() && self.on_double_click.is_none() && self.interaction.is_none() {
+        if self.on_event.is_none()
+            && self.on_double_click.is_none()
+            && self.interaction.is_none()
+            && self.drag.is_none()
+        {
             return None;
         }
 
@@ -228,6 +311,16 @@ where
 
     fn waits_for_double_click(&self) -> bool {
         self.on_double_click.is_some()
+    }
+
+    fn drags(&self, input: MouseInput) -> bool {
+        // Exactly, as bindings match: Alt + Left must not grab when only Left
+        // was asked for, or Shift + Left selection could not start on a feature.
+        self.drag == Some(input)
+    }
+
+    fn drags_touch(&self) -> bool {
+        self.drag.is_some()
     }
 
     fn emit(
@@ -260,8 +353,21 @@ where
             position: ctx.position(),
         };
 
+        let drag = |hit| {
+            let (start, start_position) = ctx.drag.unwrap_or((ctx.cursor, None));
+
+            FeatureDrag {
+                hit,
+                start,
+                start_position,
+            }
+        };
+
         let event = match kind {
             Kind::DoubleClick => return self.on_double_click.as_ref()?(hit),
+            Kind::DragStart => FeatureEvent::DragStarted(drag(hit)),
+            Kind::Drag => FeatureEvent::Dragged(drag(hit)),
+            Kind::DragEnd => FeatureEvent::DragEnded(drag(hit)),
             Kind::Press => FeatureEvent::Pressed(hit),
             Kind::Release => FeatureEvent::Released(hit),
             Kind::Click => FeatureEvent::Clicked(hit),
@@ -270,5 +376,117 @@ where
         };
 
         self.on_event.as_ref()?(event)
+    }
+}
+
+/// What is holding a grabbed feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pointer {
+    Mouse(mouse::Button),
+    Finger(touch::Finger),
+}
+
+impl Pointer {
+    fn button(self) -> Option<mouse::Button> {
+        match self {
+            Pointer::Mouse(button) => Some(button),
+            Pointer::Finger(_) => None,
+        }
+    }
+}
+
+/// A feature held by a press on a [`draggable`](Features::draggable) layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Grab {
+    pub target: Target,
+    pub pointer: Pointer,
+    pub start: Point,
+    pub start_position: Option<GeoPoint2d>,
+    pub last: Point,
+    travelled: f32,
+    pub active: bool,
+}
+
+impl Grab {
+    pub fn new(
+        target: Target,
+        pointer: Pointer,
+        start: Point,
+        start_position: Option<GeoPoint2d>,
+    ) -> Self {
+        Self {
+            target,
+            pointer,
+            start,
+            start_position,
+            last: start,
+            travelled: 0.0,
+            active: false,
+        }
+    }
+
+    /// The pointer went to `to`: the events to report, in order.
+    pub fn moved(&mut self, to: Point) -> &'static [Kind] {
+        self.travelled = self.travelled.max(self.start.distance(to));
+
+        if !self.active {
+            if self.travelled <= DRAG_DISTANCE {
+                return &[];
+            }
+
+            self.active = true;
+            self.last = to;
+
+            return &[Kind::DragStart, Kind::Drag];
+        }
+
+        if to == self.last {
+            return &[];
+        }
+
+        self.last = to;
+
+        &[Kind::Drag]
+    }
+
+    /// The pointer let go
+    pub fn released(&self) -> Option<Kind> {
+        self.active.then_some(Kind::DragEnd)
+    }
+
+    /// Where `event` moved this grab's pointer to, in widget-local pixels.
+    pub fn moved_to(&self, event: &Event, bounds: Rectangle) -> Option<Point> {
+        let position = match (event, self.pointer) {
+            (Event::Mouse(mouse::Event::CursorMoved { position }), Pointer::Mouse(_)) => *position,
+            (Event::Touch(touch::Event::FingerMoved { id, position }), Pointer::Finger(finger))
+                if *id == finger =>
+            {
+                *position
+            }
+            _ => return None,
+        };
+
+        Some(Point::new(position.x - bounds.x, position.y - bounds.y))
+    }
+
+    /// Whether `event` lets go of this grab. A second press of the held
+    /// button counts too: its release was lost outside the window, as the
+    /// recognizer assumes for a map drag.
+    pub fn released_by(&self, event: &Event) -> bool {
+        match (event, self.pointer) {
+            (
+                Event::Mouse(
+                    mouse::Event::ButtonReleased(button) | mouse::Event::ButtonPressed(button),
+                ),
+                Pointer::Mouse(held),
+            ) => *button == held,
+            (
+                Event::Touch(
+                    touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+                ),
+                Pointer::Finger(held),
+            ) => *id == held,
+            _ => false,
+        }
     }
 }

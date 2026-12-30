@@ -94,7 +94,7 @@ pub(crate) struct Handle {
 pub(crate) struct LayerKey(usize);
 
 impl LayerKey {
-    fn next() -> Self {
+    pub(crate) fn next() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
 
         // Only uniqueness matters, not ordering against other memory.

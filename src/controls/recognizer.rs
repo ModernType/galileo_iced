@@ -132,6 +132,8 @@ pub(crate) struct Context {
     /// The pointer inside the map
     pub local: Option<Point>,
     pub claimed: bool,
+    /// A draggable feature holds the pointer
+    pub grabbed: bool,
 }
 
 /// A mouse button held down on the map.
@@ -221,6 +223,16 @@ fn wanted<Message>(bindings: &[Binding<Message>], kind: Kind) -> bool {
 }
 
 impl Recognizer {
+    /// The modifiers held now, which a press is matched with.
+    pub fn modifiers(&self) -> Modifiers {
+        self.modifiers
+    }
+
+    /// Whether a finger is down on the map.
+    pub fn touching(&self) -> bool {
+        !self.fingers.is_empty()
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.mouse.is_some_and(|drag| drag.active) || self.touch != TouchGesture::None
     }
@@ -266,6 +278,13 @@ impl Recognizer {
                 let Some(position) = ctx.local else {
                     return out;
                 };
+
+                // The press grabbed a feature: recording it would pan the map
+                // under the feature, or count it toward a map double click.
+                if ctx.grabbed {
+                    out.capture = true;
+                    return out;
+                }
 
                 // One button at a time, like galileo: a second button pressed
                 // during a drag neither ends it nor starts another. The same
@@ -438,6 +457,13 @@ impl Recognizer {
         match *event {
             touch::Event::FingerPressed { id, position } => {
                 if ctx.local.is_none() && self.fingers.is_empty() {
+                    return;
+                }
+
+                // As for the mouse: a finger holding a feature, or one added
+                // while a feature is held, must not pan or pinch.
+                if ctx.grabbed {
+                    out.capture = true;
                     return;
                 }
 

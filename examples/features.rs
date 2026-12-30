@@ -1,10 +1,11 @@
 //! Geometry and symbols on the map, with handlers attached to the features.
 //!
 //! Two thousand clickable points and one polygon, all drawn by galileo rather
-//! than by iced widgets. Click a point to toggle it; Shift + drag a box to
-//! select every point inside it.
+//! than by iced widgets. Click a point to toggle it, drag it to move it, and
+//! Shift + drag a box to select every point inside it.
 
 use galileo::galileo_types::cartesian::Point3;
+use galileo::galileo_types::geo::GeoPoint;
 use galileo::galileo_types::geo::impls::GeoPoint2d;
 use galileo::galileo_types::geometry::Geom;
 use galileo::galileo_types::impls::{ClosedContour, Polygon};
@@ -50,6 +51,8 @@ struct App {
     region: FeatureLayerKey<()>,
     hovered: Option<String>,
     clicked: Option<String>,
+    /// The place being dragged, and where it was when the drag began.
+    dragging: Option<(FeatureId, GeoPoint2d)>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +62,13 @@ enum Message {
     DoubleClicked(String),
     Hovered(Option<String>),
     Selected(Selection),
+    Grabbed(FeatureId),
+    /// A place dragged from under the pointer at `start` to under `now`.
+    Dragged {
+        start: GeoPoint2d,
+        now: GeoPoint2d,
+    },
+    Dropped,
 }
 
 impl App {
@@ -100,6 +110,7 @@ impl App {
             region,
             hovered: None,
             clicked: None,
+            dragging: None,
         }
     }
 
@@ -145,6 +156,48 @@ impl App {
 
                 self.clicked = Some(format!("{} places selected", ids.len()));
             }
+            Message::Grabbed(id) => {
+                let grabbed = self.map.feature_layer(self.places, |layer| {
+                    let feature = layer.get(id)?;
+                    let Geom::Point(origin) = feature.geometry() else {
+                        return None;
+                    };
+
+                    Some((*origin, feature.data().name.clone()))
+                });
+
+                if let Some((origin, name)) = grabbed.flatten() {
+                    self.dragging = Some((id, origin));
+                    self.clicked = Some(format!("dragging {name}"));
+                }
+            }
+            Message::Dragged { start, now } => {
+                let Some((id, origin)) = self.dragging else {
+                    return;
+                };
+
+                // The pointer's offset since the press, applied to where the
+                // place was then: the place keeps its distance from the
+                // pointer, and nothing accumulates across steps.
+                let moved = latlon!(
+                    origin.lat() + (now.lat() - start.lat()),
+                    origin.lon() + (now.lon() - start.lon())
+                );
+
+                self.map.feature_layer(self.places, |layer| {
+                    layer.modify(id, |feature| feature.set_geometry(moved))
+                });
+            }
+            Message::Dropped => {
+                if let Some((id, _)) = self.dragging.take() {
+                    self.clicked = self
+                        .map
+                        .feature_layer(self.places, |layer| {
+                            layer.get(id).map(|f| format!("{} dropped", f.data().name))
+                        })
+                        .flatten();
+                }
+            }
         }
     }
 
@@ -157,8 +210,15 @@ impl App {
             ))
             .features(
                 Features::new(self.places)
+                    .draggable(mouse::Button::Left)
                     .on_event(|event| match event {
                         FeatureEvent::Clicked(hit) => Some(Message::Clicked(hit.id)),
+                        FeatureEvent::DragStarted(drag) => Some(Message::Grabbed(drag.hit.id)),
+                        FeatureEvent::Dragged(drag) => Some(Message::Dragged {
+                            start: drag.start_position?,
+                            now: drag.hit.position?,
+                        }),
+                        FeatureEvent::DragEnded(_) => Some(Message::Dropped),
                         FeatureEvent::Entered(hit) => {
                             Some(Message::Hovered(Some(hit.data.name.clone())))
                         }

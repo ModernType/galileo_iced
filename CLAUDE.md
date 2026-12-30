@@ -14,9 +14,9 @@ A [Galileo](https://github.com/Maximkaaa/galileo) map widget for [iced](https://
 
 ```sh
 cargo run --example many_pins                    # the widget under a thousand pinned children
-cargo run --example features                     # feature layers: 2000 clickable points and a polygon, Shift+drag box selection
+cargo run --example features                     # feature layers: 2000 clickable, draggable points and a polygon, Shift+drag box selection
 cargo run --example controls                     # rebinding map actions, keys, double click, a static mode
-cargo test                                       # gesture recognition, bindings, view arithmetic (src/controls/), box selection (src/state.rs)
+cargo test                                       # gesture recognition, bindings, view arithmetic (src/controls/), feature dragging (src/interaction.rs)
 cargo test --lib a_drag_starts_changes_and_ends  # a single test
 cargo run --example screenshot -- /tmp/map.png   # renders, reads the frame back through iced::window::screenshot, writes a PNG
 cargo clippy --all-targets
@@ -39,7 +39,7 @@ One job each:
 - `src/pipeline.rs` + `src/blit.wgsl` — the `iced_wgpu` custom primitive and the blit shader.
 - `src/feature.rs` — `LayerState`, `MapFeature`, `HitArea` and hit testing against galileo's `FeatureLayer`.
 - `src/symbol.rs` — the crate's own `Symbol` trait (draws *and* reports a hit area), its impls for galileo's built-in symbols, `WithHitArea` and `ImageSymbol`.
-- `src/interaction.rs` — `Features`, the per-layer handlers, and the type-erased dispatch the widget holds.
+- `src/interaction.rs` — `Features`, the per-layer handlers, the type-erased dispatch the widget holds, and `Grab` (the feature-drag state machine).
 - `src/controls/mod.rs` — `Pan` / `Rotate` / `Tilt` / `Zoom` / `Select` (+ `Selection`), `Binding`, `MapAction`, `ViewLimits`, and the view arithmetic each action applies.
 - `src/controls/input.rs` — the public `input` module: the `Motion` / `Scalar` / `Trigger` kinds, the input types and their adapters.
 - `src/controls/recognizer.rs` — the gesture `Recognizer` and its `Recognized` events.
@@ -124,7 +124,7 @@ The trait is handed **only the payload**. The rest of the feature stays with the
 
 `update` dispatches features after the pinned children and **before** the map: pins draw over the map primitive so they stay on top, and a pin that levitates the cursor hides the feature underneath exactly as it hides the map.
 
-A press on a feature is **not** captured and does not levitate the cursor. A feature only claims the gesture at release, once it turns out to have been a click rather than a drag — so dragging from a feature pans and a wheel over one zooms. The cost is that a click may move the map by up to `CLICK_DISTANCE`, the same trade `on_click` already documents. A layer claims the click by returning `Some` for `FeatureEvent::Clicked`; then `publish_click` suppresses the widget's own `on_click` so one gesture yields one message. This is why press tracking was split out of `track_click` into `track_press` + `publish_click`: both halves need the same notion of what a click is, and the feature dispatch has to read the press before the release consumes it.
+A press on a feature is **not** captured and does not levitate the cursor — unless its layer is draggable with that trigger (see "Dragging" below). A feature only claims the gesture at release, once it turns out to have been a click rather than a drag — so dragging from a feature pans and a wheel over one zooms. The cost is that a click may move the map by up to `CLICK_DISTANCE`, the same trade `on_click` already documents. A layer claims the click by returning `Some` for `FeatureEvent::Clicked`; then `publish_click` suppresses the widget's own `on_click` so one gesture yields one message. This is why press tracking was split out of `track_click` into `track_press` + `publish_click`: both halves need the same notion of what a click is, and the feature dispatch has to read the press before the release consumes it.
 
 Double clicks have their **own handler**, `Features::on_double_click`, and setting it is what makes the widget **wait**: a click on such a layer is held in `WidgetState::pending_click` for `DOUBLE_CLICK_WINDOW` (200 ms — shorter than iced's 300 ms because every single click on that layer pays it as latency). A second click on the same feature with the same button within the window and `DOUBLE_CLICK_DISTANCE` (6 px, iced's) runs only `on_double_click`; the first click is never reported. Otherwise `Clicked` goes out when the window closes: holding a click calls `shell.request_redraw_at(deadline)`, and `update` flushes it on that `RedrawRequested` (`flush_due_click`) — one wake-up, idle CPU stays 0%. Any release that is not a feature click, or a click this one does not complete, flushes a held click immediately. Layers without `on_double_click` report clicks at once.
 
@@ -136,6 +136,17 @@ Double clicks have their **own handler**, `Features::on_double_click`, and setti
 Hover is `Entered` / `Exited`, edge-triggered — only when the feature under the pointer *changes* — so a tooltip application is not woken by movement across one feature, matching how `publish_cursor` reports departure once. Moving straight from A to B is `Exited(A)` then `Entered(B)`. `Exited` carries only the id, so it needs no lock and still fires for a feature that was removed. On touch it follows a held finger, since there is no hover without contact.
 
 Hover is not hit-tested on pointer moves while the map is being dragged (the cursor shows `Grabbing` throughout, even over a feature); it catches up on the first move afterwards. `mouse_interaction` reads `WidgetState::hover` instead of hit-testing again, which would double the cost of every mouse move.
+
+#### Dragging
+
+`Features::draggable(input)` (`impl Into<MouseInput>`, modifiers exact, plus one finger) makes a press on a feature **grab** it. The app is told and moves the geometry itself — the crate has no move helper, by design: snapping, constraints and refusal are the app's. Things to know:
+
+- The grab is taken **at press**, in `dispatch_features`, as `WidgetState::grab: Option<interaction::Grab>`. The recognizer is then handed `Context::grabbed` and records nothing for the press (no `MouseDrag`, no finger), so the map cannot pan, pinch, or count it toward a map click / double click. Focus still moves. While a feature is held, other buttons and fingers are ignored by the map as well; only a *first* finger grabs (`Recognizer::touching`).
+- `Grab` is shell-free and unit-tested: same `DRAG_DISTANCE` and running-maximum travel as `MouseDrag`, so a press is a feature drag exactly when it would have been a pan. Within the threshold it stays a click and the ordinary release path (`Clicked`, double click, `on_click`) is untouched; past it, `DragStarted` and the first `Dragged` go out together, then `Dragged` per move, `DragEnded` on release at the last position.
+- `track_grab` runs **before** `dispatch_features`, so a release reports `DragEnded` before `Released`, and the hover skip there (an active grab, like a pan, does not hit-test moves) already sees the grab gone.
+- Moves are read from the **raw event position** minus the bounds origin, not `cursor.position_in`: a pin under the pointer levitates the cursor and the pointer may leave the widget, and neither should drop the feature. A second press of the held button ends the grab — its release was lost outside the window, the same assumption the recognizer makes.
+- Events carry **absolute** positions (`FeatureDrag { hit, start, start_position }`, `hit.cursor`/`hit.position` = now). `start_position` is unprojected once at press, so it stays right if the view changes mid-drag (a wheel zoom). `examples/features.rs` applies the pointer's degree offset since the start to the place's original position, so nothing accumulates across steps.
+- `mouse_interaction` shows `Grabbing` during an active grab. `FeatureDispatch::hit` keeps a draggable layer on the pointer path even with no handler.
 
 **Handlers run with the map locked**, which is what lets `FeatureHit` borrow the payload. std's `Mutex` is not re-entrant, so a handler — or a `feature_layer` closure — that called back into `MapState` (`view`, `set_view`, `unproject`, ...) would deadlock. That is documented on `Features` and `feature_layer`, and the whole point of carrying a `FeatureId` into a message is that the work happens in `update`. The crate itself must not trip on this either: `EventContext` unprojects the cursor from the `MapView` already in hand with the free `state::unproject`, never through `MapState::unproject`; `interaction::tests::a_handler_reading_the_position_does_not_deadlock` guards it.
 
